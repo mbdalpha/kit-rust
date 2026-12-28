@@ -1,0 +1,300 @@
+namespace kit.model
+
+/// One character of text at `at`, which moves past it. Surrogates come out as they are.
+fn next_char(d: [u8], mut at: u64) -> u32 {
+    let b = d[at].to_u32()
+    if b < 128 {
+        at += 1
+        return b
+    }
+    let more: u64 = if b >= 240 { 3 } else if b >= 224 { 2 } else { 1 }
+    let c = if more == 3 { b & 7 } else if more == 2 { b & 15 } else { b & 31 }
+    for i in 1..=more { c = (c << 6) | (d[at + i].to_u32() & 63) }
+    at += more + 1
+    c
+}
+
+fn push_hex(mut out: std.bytes.Bytes, value: u32, width: u64) {
+    let digits: [u8] = "0123456789abcdef"
+    for i in 0..width { out.push_byte(digits[((value >> ((width - 1 - i) * 4).to_u32()) & 15).to_u64()]) }
+}
+
+/// Appends Python's `repr` of text.
+fn push_repr(mut out: std.bytes.Bytes, d: [u8]) {
+    let single = d.find_byte(0, d.len(), 39) < d.len()
+    let double = d.find_byte(0, d.len(), 34) < d.len()
+    let quote: u8 = if single && !double { 34 } else { 39 }
+    out.push_byte(quote)
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let c = next_char(d, mut at)
+        if c == 92 || c == quote.to_u32() {
+            out.push_byte(92)
+            out.push_byte(c.to_u8())
+        }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c < 32 || c == 127 || (c < 256 && !kit.unicode.is_printable(c)) {
+            out.push_str("\\x")
+            push_hex(mut out, c, 2)
+        }
+        else if c >= 55296 && c < 57344 || !kit.unicode.is_printable(c) {
+            out.push_str(if c < 65536 { "\\u" } else { "\\U" })
+            push_hex(mut out, c, if c < 65536 { 4 } else { 8 })
+        }
+        else { out.push_bytes(d[from..at]) }
+    }
+    out.push_byte(quote)
+}
+
+fn owned(out: std.bytes.Bytes) -> str { out.to_str() catch { _ => "" } }
+
+pub fn repr_text(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_repr(mut out, d)
+    owned(out)
+}
+
+/// The bytes of base64 text that the loader has checked.
+fn unbase64(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let held: u32 = 0
+    for b in d {
+        if b == 61 { break }
+        let v = if b >= 97 { b - 71 } else if b >= 65 { b - 65 } else if b >= 48 { b + 4 } else if b == 43 { 62u8 } else { 63u8 }
+        bits = ((bits & 4095) << 6) | v.to_u32()
+        held += 6
+        if held >= 8 {
+            held -= 8
+            out.push(((bits >> held) & 255).to_u8())
+        }
+    }
+    move out
+}
+
+/// Appends Python's `repr` of bytes.
+fn push_bytes_repr(mut out: std.bytes.Bytes, d: [u8]) {
+    let quote: u8 = if d.find_byte(0, d.len(), 39) < d.len() && d.find_byte(0, d.len(), 34) == d.len() { 34 } else { 39 }
+    out.push_byte(98)
+    out.push_byte(quote)
+    for b in d {
+        if b == quote || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b < 32 || b >= 127 {
+            out.push_str("\\x")
+            push_hex(mut out, b.to_u32(), 2)
+        }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(quote)
+}
+
+/// Appends Python's `repr`. The order of a set with several items depends on hashes, so that is left to Python.
+fn Model.push_repr(m: Model, mut out: std.bytes.Bytes, node: u32) fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Null => out.push_str("None"),
+        .False => out.push_str("False"),
+        .True => out.push_str("True"),
+        .Int => out.push_i64(c.at.to_i64()),
+        .Big => out.push_bytes(m.text(node)),
+        .Real => {
+            let x = std.f64.from_bits(c.at)
+            if x != x { out.push_str("nan") }
+            else if x.abs() > 1.7976931348623157e308 { out.push_str(if x < 0.0 { "-inf" } else { "inf" }) }
+            else { kit.pytext.push_real(mut out, x) }
+        }
+        .Text => push_repr(mut out, m.text(node)),
+        .Tuple | .List => {
+            let tuple = c.tag == .Tuple
+            out.push_byte(if tuple { 40 } else { 91 })
+            let links = m.links_of(node)
+            for i in 0..links.len() {
+                if i > 0 { out.push_str(", ") }
+                m.push_repr(mut out, links[i])?
+            }
+            if tuple && links.len() == 1 { out.push_byte(44) }
+            out.push_byte(if tuple { 41 } else { 93 })
+        }
+        .Map => {
+            out.push_byte(123)
+            let links = m.links_of(node)
+            let i: u64 = 0
+            while i < links.len() {
+                if i > 0 { out.push_str(", ") }
+                m.push_repr(mut out, links[i])?
+                out.push_str(": ")
+                m.push_repr(mut out, links[i + 1])?
+                i += 2
+            }
+            out.push_byte(125)
+        }
+        .Bytes => push_bytes_repr(mut out, unbase64(m.text(node))),
+        .Set | .FrozenSet => {
+            let links = m.links_of(node)
+            if links.len() > 1 { fail kit.doc.Stop.Unported { why: "a message that shows a set in Python's own order" } }
+            let frozen = c.tag == .FrozenSet
+            if frozen || links.len() == 0 { out.push_str(if frozen { "frozenset(" } else { "set(" }) }
+            for item in links {
+                out.push_byte(123)
+                m.push_repr(mut out, item)?
+                out.push_byte(125)
+            }
+            if frozen || links.len() == 0 { out.push_byte(41) }
+        }
+        .Enum => {
+            let k = c.kind.to_u64()
+            for i in kit.schema.ENUM_FROM[k].to_u64()..kit.schema.ENUM_FROM[k + 1].to_u64() {
+                if m.is_str(node, kit.schema.ENUM_VALUES[i]) { out.push_str("<${kit.schema.ENUMS[k]}.${kit.schema.ENUM_NAMES[i]}: ") }
+            }
+            push_repr(mut out, m.text(node))
+            out.push_byte(62)
+        }
+        .Record => {
+            let from = kit.schema.FIELD_FROM[c.kind.to_u64()].to_u64()
+            let links = m.links_of(node)
+            out.push_str(m.short_name(node))
+            out.push_byte(40)
+            for i in 0..links.len() {
+                if i > 0 { out.push_str(", ") }
+                let slot = kit.schema.SHOWN_SLOT[from + i].to_u64()
+                let value = links[slot]
+                out.push_str(kit.schema.SHOWN_NAME[from + i])
+                out.push_byte(61)
+                let proxy = (kit.schema.FIELD_FLAGS[from + slot] & kit.schema.MAPPING) != 0 && m.cells[value.to_u64()].tag == .Map
+                if proxy { out.push_str("mappingproxy(") }
+                m.push_repr(mut out, value)?
+                if proxy { out.push_byte(41) }
+            }
+            out.push_byte(41)
+        }
+    }
+}
+
+pub fn Model.repr(m: Model, node: u32) -> str fails { kit.doc.Stop } {
+    let out = std.bytes.Bytes.new()
+    m.push_repr(mut out, node)?
+    owned(out)
+}
+
+/// Text as an f-string shows it. Text with a lone surrogate cannot be shown here.
+pub fn Model.shown(m: Model, node: u32) -> str fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    if c.tag == .Text || c.tag == .Enum {
+        return std.bytes.to_str(m.text(node)) catch { _ => return fail kit.doc.Stop.Unported { why: "a message with a lone surrogate" } }
+    }
+    m.repr(node)?
+}
+
+/// Whether text has a character that Python's `strip` keeps.
+pub fn has_ink(d: [u8]) -> bool {
+    let at: u64 = 0
+    while at < d.len() { if !is_space(next_char(d, mut at)) { return true } }
+    false
+}
+
+/// Python's `str.isspace` for one character.
+fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 133 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202)
+        || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+/// Python's `casefold` followed by `strip`, exact for every text that can equal an ASCII word.
+fn fold_strip(d: [u8]) -> str {
+    let text = std.bytes.to_str(d) catch { _ => return "\u{fffd}" }
+    let from: u64 = 0
+    let to = d.len()
+    while from < to {
+        let at = from
+        if !is_space(next_char(d, mut at)) { break }
+        from = at
+    }
+    while to > from {
+        let start = to - 1
+        while d[start] >= 128 && d[start] < 192 { start -= 1 }
+        let at = start
+        if !is_space(next_char(d, mut at)) { break }
+        to = start
+    }
+    let part: view str = text[from..to]
+    kit.pytext.fold_ascii_key(part)
+}
+
+const MOVE_COST: u64 = 2
+
+fn fold_byte(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+
+fn swap_cost(a: u8, b: u8) -> u64 {
+    if (a & 31) != (b & 31) { return MOVE_COST }
+    if a == b { return 0 }
+    if fold_byte(a) == fold_byte(b) { 1 } else { MOVE_COST }
+}
+
+/// CPython's edit distance for name suggestions. Anything past `limit` comes out as `limit + 1`.
+fn edit_distance(a: [u8], b: [u8], limit: u64) -> u64 {
+    if a == b { return 0 }
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let a_end = a.len()
+    let b_end = b.len()
+    while a_end > from && b_end > from && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1
+        b_end -= 1
+    }
+    let x = a[from..a_end]
+    let y = b[from..b_end]
+    if x.len() == 0 || y.len() == 0 { return (x.len() + y.len()) * MOVE_COST }
+    if x.len() > 40 || y.len() > 40 { return limit + 1 }
+    let short = if y.len() < x.len() { y } else { x }
+    let long = if y.len() < x.len() { x } else { y }
+    if (long.len() - short.len()) * MOVE_COST > limit { return limit + 1 }
+    let row: Vec<u64> = []
+    for i in 0..short.len() { row.push((i + 1) * MOVE_COST) }
+    let result: u64 = 0
+    for j in 0..long.len() {
+        let code = long[j]
+        let distance = j * MOVE_COST
+        result = distance
+        let least = 18446744073709551615u64
+        for i in 0..short.len() {
+            let swap = distance + swap_cost(code, short[i])
+            distance = row[i]
+            let step = std.num.min(result, distance) + MOVE_COST
+            result = std.num.min(step, swap)
+            row[i] = result
+            if result < least { least = result }
+        }
+        if least > limit { return limit + 1 }
+    }
+    result
+}
+
+/// The parameter name CPython suggests for an unknown keyword.
+fn suggestion(kind: u16, given: str) -> Option<str> {
+    let name: [u8] = given
+    let from = kit.schema.FIELD_FROM[kind.to_u64()].to_u64()
+    let to = kit.schema.FIELD_FROM[kind.to_u64() + 1].to_u64()
+    let best: Option<str> = .None
+    let least = 18446744073709551615u64
+    for i in from..=to {
+        let item: str = if i == from { "self" } else { kit.schema.NAMES[kit.schema.FIELD_NAME[i - 1].to_u64()] }
+        let bytes: [u8] = item
+        if bytes == name { continue }
+        let limit = std.num.min((name.len() + bytes.len() + 3) * MOVE_COST / 6, least - 1)
+        let distance = edit_distance(name, bytes, limit)
+        if distance > limit { continue }
+        if best.is_none() || distance < least {
+            best = .Some(item.clone())
+            least = distance
+        }
+    }
+    best
+}

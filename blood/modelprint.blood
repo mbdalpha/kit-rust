@@ -1,0 +1,254 @@
+namespace kit.model
+
+const CHUNK: u64 = 196608
+
+/// Where finished text goes, one chunk at a time.
+service Drain {
+    fn put(chunk: [u8]) fails { std.sys.IoError };
+}
+
+layer ToOutput: Drain needs { std.sys.Stdio } {
+    fn put(chunk: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(chunk)? }
+}
+
+/// For text that stays in the printer's own buffer.
+layer Nowhere: Drain {
+    fn put(_chunk: [u8]) fails { std.sys.IoError } {}
+}
+
+/// Writes interchange JSON with sorted keys, either indented by two spaces and in ASCII, or compact.
+/// `spaced` puts a space after each comma and colon of compact text, as Python does by default.
+struct Printer { out: std.bytes.Bytes, compact: bool, limit: u64, spaced: bool = false }
+
+fn Printer.line(mut p: Printer, depth: u64) {
+    if p.compact { return }
+    p.out.push_byte(10)
+    let left = depth * 2
+    while left >= 16 {
+        p.out.push_str("                ")
+        left -= 16
+    }
+    while left > 0 {
+        p.out.push_byte(32)
+        left -= 1
+    }
+}
+
+fn Printer.next(mut p: Printer, first: bool, depth: u64) {
+    if !first { p.out.push_str(if p.spaced { ", " } else { "," }) }
+    p.line(depth + 1)
+}
+
+fn Printer.colon(mut p: Printer) { p.out.push_str(if p.compact && !p.spaced { ":" } else { ": " }) }
+
+fn Printer.string(mut p: Printer, d: [u8]) {
+    p.out.push_byte(34)
+    let at: u64 = 0
+    while at < d.len() {
+        // Python escapes DEL in ASCII text, and the standard scan does not stop at it.
+        let stop = if p.compact { text_stop(d, at) } else { std.bytes.find_byte(d, at, std.json.stop_at(d, at), 127) }
+        p.out.push_bytes(d[at..stop])
+        if stop >= d.len() { break }
+        at = stop
+        let c = next_char(d, mut at)
+        match c {
+            34 => p.out.push_str("\\\""),
+            92 => p.out.push_str("\\\\"),
+            10 => p.out.push_str("\\n"),
+            13 => p.out.push_str("\\r"),
+            9 => p.out.push_str("\\t"),
+            8 => p.out.push_str("\\b"),
+            12 => p.out.push_str("\\f"),
+            127 => p.out.push_str(if p.compact { "\u{7f}" } else { "\\u007f" }),
+            _ => {
+                let wide = c >= 65536
+                p.out.push_str("\\u")
+                push_hex(mut p.out, if wide { 55296 + ((c - 65536) >> 10) } else { c }, 4)
+                if wide {
+                    p.out.push_str("\\u")
+                    push_hex(mut p.out, 56320 + ((c - 65536) & 1023), 4)
+                }
+            }
+        }
+    }
+    p.out.push_byte(34)
+}
+
+fn Printer.items(mut p: Printer, m: Model, items: [u32], depth: u64) needs { Drain } fails { std.sys.IoError, kit.doc.Stop } {
+    if items.len() == 0 {
+        p.out.push_str("[]")
+        return
+    }
+    p.out.push_byte(91)
+    for i in 0..items.len() {
+        p.next(i == 0, depth)
+        p.node(m, items[i], depth + 1)?
+    }
+    p.line(depth)
+    p.out.push_byte(93)
+}
+
+fn Printer.tagged(mut p: Printer, m: Model, tag: str, items: [u32], depth: u64) needs { Drain } fails { std.sys.IoError, kit.doc.Stop } {
+    p.out.push_byte(123)
+    p.line(depth + 1)
+    p.string(raw(tag))
+    p.colon()
+    p.items(m, items, depth + 1)?
+    p.line(depth)
+    p.out.push_byte(125)
+}
+
+fn Printer.pair(mut p: Printer, first: str, a: [u8], second: str, b: [u8], depth: u64) {
+    p.out.push_byte(123)
+    p.line(depth + 1)
+    p.string(raw(first))
+    p.colon()
+    p.string(a)
+    if second != "" {
+        p.next(false, depth)
+        p.string(raw(second))
+        p.colon()
+        p.string(b)
+    }
+    p.line(depth)
+    p.out.push_byte(125)
+}
+
+fn Printer.node(mut p: Printer, m: Model, node: u32, depth: u64) needs { Drain } fails { std.sys.IoError, kit.doc.Stop } {
+    if p.out.len() >= p.limit {
+        Drain.put(p.out)?
+        p.out.clear()
+    }
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Null => p.out.push_str("null"),
+        .False => p.out.push_str("false"),
+        .True => p.out.push_str("true"),
+        .Int => p.out.push_i64(c.at.to_i64()),
+        .Big => p.out.push_bytes(m.text(node)),
+        .Real => kit.pytext.push_real(mut p.out, std.f64.from_bits(c.at)),
+        .Text => p.string(m.text(node)),
+        .Enum => p.pair("$$enum", raw(kit.schema.ENUMS[c.kind.to_u64()]), "value", m.text(node), depth),
+        .Bytes => p.pair("$$bytes", m.text(node), "", b"", depth),
+        .Tuple => p.tagged(m, "$$tuple", m.links_of(node), depth)?,
+        .List => p.items(m, m.links_of(node), depth)?,
+        .FrozenSet => p.tagged(m, "$$frozenset", m.sorted_items(node)?, depth)?,
+        .Set => p.tagged(m, "$$set", m.sorted_items(node)?, depth)?,
+        .Map => p.map(m, m.links_of(node), depth)?,
+        .Record => {
+            let kind = c.kind.to_u64()
+            p.out.push_byte(123)
+            p.line(depth + 1)
+            p.out.push_str("\"$$type\"")
+            p.colon()
+            p.string(raw(kit.schema.RECORDS[kind]))
+            let links = m.links_of(node)
+            let from = kit.schema.FIELD_FROM[kind].to_u64()
+            for i in 0..links.len() {
+                let slot = kit.schema.WIRE_ORDER[from + i].to_u64()
+                p.next(false, depth)
+                p.string(raw(kit.schema.FIELD_WIRE[from + slot]))
+                p.colon()
+                p.node(m, links[slot], depth + 1)?
+            }
+            p.line(depth)
+            p.out.push_byte(125)
+        }
+    }
+}
+
+fn Printer.map(mut p: Printer, m: Model, links: [u32], depth: u64) needs { Drain } fails { std.sys.IoError, kit.doc.Stop } {
+    if links.len() == 0 {
+        p.out.push_str("{}")
+        return
+    }
+    let order: Vec<u32> = []
+    for i in 0..links.len() / 2 {
+        if !m.is_text(links[i * 2]) { fail type_error("wire object keys must be strings") }
+        order.push((i * 2).to_u32())
+    }
+    order.sort_by(|a, b| std.bytes.cmp(m.text(links[a.to_u64()]), m.text(links[b.to_u64()])))
+    p.out.push_byte(123)
+    let first = true
+    for at in order {
+        p.next(first, depth)
+        first = false
+        p.string(m.text(links[at.to_u64()]))
+        p.colon()
+        p.node(m, links[at.to_u64() + 1], depth + 1)?
+    }
+    p.line(depth)
+    p.out.push_byte(125)
+}
+
+struct Keyed { key: Vec<u8>, node: u32 }
+
+/// The members of a set in the order Python writes them: by their own compact JSON.
+fn Model.sorted_items(m: Model, node: u32) -> Vec<u32> fails { kit.doc.Stop } {
+    let all: Vec<Keyed> = []
+    for item in m.links_of(node) { all.push(Keyed { key: m.compact_json(item)?.into_vec(), node: item }) }
+    all.sort_by(|a, b| std.bytes.cmp(a.key, b.key))
+    let nodes: Vec<u32> = []
+    for item in all { nodes.push(item.node) }
+    move nodes
+}
+
+/// A value as compact JSON with sorted keys, where text is not escaped to ASCII.
+pub fn Model.compact_json(m: Model, node: u32) -> std.bytes.Bytes fails { kit.doc.Stop } { m.json_line(node, false)? }
+
+/// The text that Python hashes: like `compact_json`, but with spaces after commas and colons.
+pub fn Model.spaced_json(m: Model, node: u32) -> std.bytes.Bytes fails { kit.doc.Stop } { m.json_line(node, true)? }
+
+fn Model.json_line(m: Model, node: u32, spaced: bool) -> std.bytes.Bytes fails { kit.doc.Stop } {
+    let p = Printer { out: std.bytes.Bytes.new(), compact: true, limit: 18446744073709551615u64, spaced }
+    provide { Nowhere } {
+        try { p.node(m, node, 0)? } catch {
+            kit.doc.Stop.Unported { why } => fail kit.doc.Stop.Unported { why },
+            kit.doc.Stop.Failed { kind, message } => fail kit.doc.Stop.Failed { kind, message },
+            _ => fail crash("a value that has no JSON"),
+        }
+    }
+    move p.out
+}
+
+/// Fails as Python's JSON writer does on NaN and infinity. It meets them in output order.
+pub fn Model.check_numbers(m: Model, node: u32) fails { kit.doc.Stop } {
+    let found = false
+    for c in m.cells { if c.tag == .Real && !std.f64.is_finite(std.f64.from_bits(c.at)) { found = true } }
+    if found { m.find_number(node)? }
+}
+
+fn Model.find_number(m: Model, node: u32) fails { kit.doc.Stop } {
+    let c = m.cell(node)
+    match c.tag {
+        .Real => {
+            if !std.f64.is_finite(std.f64.from_bits(c.at)) { fail value_error("Out of range float values are not JSON compliant: ${m.repr(node)?}") }
+        }
+        .Tuple | .List => for item in m.links_of(node) { m.find_number(item)? },
+        .Set | .FrozenSet => for item in m.sorted_items(node)? { m.find_number(item)? },
+        .Record => {
+            let from = kit.schema.FIELD_FROM[c.kind.to_u64()].to_u64()
+            let links = m.links_of(node)
+            for i in 0..links.len() { m.find_number(links[kit.schema.WIRE_ORDER[from + i].to_u64()])? }
+        }
+        .Map => {
+            let links = m.links_of(node)
+            let order: Vec<u32> = []
+            for i in 0..links.len() / 2 { order.push((i * 2).to_u32()) }
+            order.sort_by(|a, b| std.bytes.cmp(m.text(links[a.to_u64()]), m.text(links[b.to_u64()])))
+            for at in order { m.find_number(links[at.to_u64() + 1])? }
+        }
+        _ => {}
+    }
+}
+
+/// Prints the report of `kit decode` for a document held as a model.
+pub fn Model.print_decoded(m: Model, partial: bool) needs { std.sys.Stdio } fails { std.sys.IoError, kit.doc.Stop } {
+    let p = Printer { out: std.bytes.Bytes.with_capacity(CHUNK * 2), compact: false, limit: CHUNK }
+    p.out.push_str("{\n  \"kind\": \"kit.decode\",\n  \"layer\": \"neutral\",\n  \"partial\": ")
+    p.out.push_str(if partial { "true" } else { "false" })
+    p.out.push_str(",\n  \"document\": ")
+    provide { ToOutput } { p.node(m, m.root, 1)? }
+    p.out.push_str("\n}\n")
+    std.sys.Stdio.write_out(p.out)?
+}

@@ -1,0 +1,648 @@
+namespace kit.model
+
+/// The document parts that feature checks look things up in.
+struct Scope { document: u32, ids: Ids, axis: Option<AxisView> }
+
+/// Turns a `ValueError` into a listed error with this prefix. Other errors go on to the caller.
+fn note(mut errors: Errors, prefix: str, move stop: kit.doc.Stop, types_too: bool) fails { kit.doc.Stop } {
+    match move stop {
+        .Failed { kind, message } => {
+            if kind != "ValueError" && !(types_too && kind == "TypeError") { fail kit.doc.Stop.Failed { kind, message } }
+            errors.add("${prefix}${message}")
+        }
+        other => fail move other,
+    }
+}
+
+/// Raises another message in place of a `ValueError`, as Python's `raise ... from` does.
+fn instead(move stop: kit.doc.Stop, message: str) -> kit.doc.Stop {
+    match move stop {
+        .Failed { kind, message: old } => if kind == "ValueError" { value_error(message) } else { kit.doc.Stop.Failed { kind, message: old } },
+        other => move other,
+    }
+}
+
+fn Model.field_is(m: Model, node: u32, name: u16, word: str) -> bool fails { kit.doc.Stop } { m.is_str(m.get(node, name)?, word) }
+
+fn Model.field_null(m: Model, node: u32, name: u16) -> bool fails { kit.doc.Stop } { m.get(node, name)? == NULL }
+
+/// Python's `in` for a field that holds a tuple.
+fn Model.field_has(m: Model, node: u32, name: u16, value: u32) -> bool fails { kit.doc.Stop } {
+    m.has(m.each(m.get(node, name)?, false)?, value)
+}
+
+/// Whether a field is a tuple with exactly these items.
+fn Model.field_equals(m: Model, node: u32, name: u16, items: [u32]) -> bool fails { kit.doc.Stop } {
+    let value = m.get(node, name)?
+    let links = m.links_of(value)
+    if m.cell(value).tag != .Tuple || links.len() != items.len() { return false }
+    for i in 0..items.len() { if !m.same(links[i], items[i]) { return false } }
+    true
+}
+
+/// Reads a feature's length in mm or angle in radians. `value` is the parameter's own value or one a configuration sets.
+fn Model.control_of(m: Model, step: u32, id: u32, parameter: Option<u32>, value: Option<u32>, angle: bool) -> f64 fails { kit.doc.Stop } {
+    let shown = m.shown(id)?
+    let p = parameter ?? 0
+    if parameter.is_none() || !m.same(m.get(p, kit.schema.N_OWNER_ID)?, m.get(step, kit.schema.N_ID)?) || !m.field_has(step, kit.schema.N_PARAMETER_IDS, id)? {
+        fail value_error("unlinked or unowned extrusion parameter ${shown}")
+    }
+    let v = if value is .Some(given) { given } else { m.get(p, kit.schema.N_VALUE)? }
+    if !m.is_record(v, kit.schema.T_PARAMETER_VALUE) { fail value_error("extrusion parameter ${shown} has no typed value") }
+    let number = m.get(v, kit.schema.N_VALUE)?
+    let word = if angle { "angle" } else { "length" }
+    if !m.field_is(v, kit.schema.N_KIND, word)? || !m.is_plain_number(number) || !m.in_range(number)? {
+        fail value_error("extrusion parameter ${shown} requires a finite numeric ${word}")
+    }
+    let unit = m.get(v, kit.schema.N_UNIT)?
+    let factor: f64 = 0.0
+    if angle { if m.is_str(unit, "rad") { factor = 1.0 } } else {
+        let units: [(str, f64); 5] = [("mm", 1.0), ("cm", 10.0), ("m", 1000.0), ("in", 25.4), ("ft", 304.8)]
+        for item in units { if m.is_str(unit, item.0) { factor = item.1 } }
+    }
+    let result = m.real(number)? * factor
+    if factor == 0.0 || !std.f64.is_finite(result) { fail value_error("extrusion parameter ${shown} has unsupported units or magnitude") }
+    result
+}
+
+fn Model.control(m: Model, s: Scope, step: u32, id: u32, angle: bool) -> f64 fails { kit.doc.Stop } {
+    m.control_of(step, id, s.ids.of(G_PARAMETERS).find(m, id)?, .None, angle)?
+}
+
+/// Checks a feature against the features before it, in the order Python does.
+fn Model.history_errors(m: Model, s: Scope, step: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let d = m.get(step, kit.schema.N_DEFINITION)?
+    let c = m.cell(d)
+    if c.tag != .Record { return }
+    match c.kind {
+        kit.schema.T_OFFSET_PLANE => m.offset_plane_graph(s, step, d, mut errors)?,
+        kit.schema.T_DISTANCE_CUT => m.cut_history(s, step, d, mut errors)?,
+        kit.schema.T_RADIUS_FILLET => {
+            m.fillet_history(s, step, d) catch { e => note(mut errors, "radius fillet ${m.id_text(step)?} has invalid selected history: ", move e, false)? }
+        }
+        kit.schema.T_FACE_OFFSET => {
+            m.face_offset_values(s, step, d, mut errors)?
+            m.face_offset_history(s, step, d, mut errors)?
+            m.face_offset_topology(s, step, d, mut errors)?
+        }
+        _ => {}
+    }
+}
+
+/// Checks a feature's definition against the parts of the document it uses.
+fn Model.definition_errors(m: Model, s: Scope, step: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let d = m.get(step, kit.schema.N_DEFINITION)?
+    let c = m.cell(d)
+    if c.tag != .Record { return }
+    match c.kind {
+        kit.schema.T_OFFSET_PLANE => {
+            m.offset_plane_values(s, step, d) catch { e => note(mut errors, "offset plane ${m.id_text(step)?} is invalid: ", move e, true)? }
+        }
+        kit.schema.T_THIN_EXTRUDE => {
+            m.thin_values(s, step, d) catch { e => note(mut errors, "thin extrusion ${m.id_text(step)?} is invalid: ", move e, true)? }
+        }
+        kit.schema.T_BOUND_MOVE => {
+            m.move_values(s, step, d) catch { e => note(mut errors, "move ${m.id_text(step)?} is invalid: ", move e, false)? }
+        }
+        kit.schema.T_SCOPED_EXTRUSION_FEATURE => m.scope_errors(s, step, d, mut errors)?,
+        kit.schema.T_PLANE_INTERSECTION_AXIS | kit.schema.T_BOUND_PLANE_AXIS => {
+            m.solve_axis(s, step, d) catch { e => note(mut errors, "plane axis ${m.id_text(step)?}: ", move e, false)? }
+        }
+        kit.schema.T_PLANE_REVOLVE => m.plane_revolve_errors(s, step, d, mut errors)?,
+        kit.schema.T_ANGULAR_REVOLVE => m.angular_errors(s, step, d, mut errors)?,
+        kit.schema.T_RADIUS_FILLET => {
+            let _: f64 = m.fillet_radius(s, step, d) catch {
+                e => {
+                    note(mut errors, "radius fillet ${m.id_text(step)?} is invalid: ", move e, false)?
+                    0.0
+                }
+            }
+        }
+        kit.schema.T_DISTANCE_EXTRUDE => {
+            let sketch = m.get(step, kit.schema.N_SKETCH_ID)?
+            if sketch == NULL || !s.ids.of(G_SKETCHES).has(m, sketch)? { errors.add("distance extrusion ${m.id_text(step)?} requires a profile sketch") }
+            let _: Span = m.distance_values(s, step, d) catch {
+                e => {
+                    note(mut errors, "distance extrusion ${m.id_text(step)?} is invalid: ", move e, false)?
+                    Span { low: 0.0, high: 0.0, tapered: false }
+                }
+            }
+        }
+        kit.schema.T_DISTANCE_CUT => m.cut_errors(s, step, d, mut errors)?,
+        kit.schema.T_EXTRUSION_FEATURE => m.extrusion_errors(step, d, mut errors)?,
+        kit.schema.T_BOUND_CONSTRUCTION_PLANE => {
+            m.datum_values(s, step, d) catch { e => note(mut errors, "construction plane ${m.id_text(step)?} is invalid: ", move e, false)? }
+        }
+        kit.schema.T_BOUND_SCALE => {
+            m.scale_values(s, step, d) catch { e => note(mut errors, "scale ${m.id_text(step)?} is invalid: ", move e, false)? }
+        }
+        kit.schema.T_BOUND_HOLE => {
+            m.hole_values(s, step, d) catch { e => note(mut errors, "hole ${m.id_text(step)?} is invalid: ", move e, false)? }
+        }
+        kit.schema.T_PLANE_EXTRUDE => {
+            m.plane_extrude_values(s, step, d) catch { e => note(mut errors, "plane extrusion ${m.id_text(step)?} is invalid: ", move e, false)? }
+        }
+        _ => {}
+    }
+}
+
+fn Model.extrusion_errors(m: Model, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    if m.field_null(d, kit.schema.N_LENGTH)? && !m.field_is(d, kit.schema.N_END_CONDITION, "through_all")? {
+        errors.add("extrusion ${m.id_text(step)?} requires a primary length")
+    }
+}
+
+fn Model.scope_errors(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let missing: Vec<u32> = []
+    for name in [kit.schema.NP_SELECTED_BODY_IDS, kit.schema.NP_AFFECTED_BODY_IDS] {
+        for id in m.each(m.get(d, name)?, false)? { if !s.ids.of(G_BODIES).has(m, id)? && !m.has(missing, id) { missing.push(id) } }
+    }
+    if missing.len() == 0 {
+        m.extrusion_errors(step, m.get(d, kit.schema.NP_EXTRUSION)?, mut errors)?
+        return
+    }
+    missing.sort_by(|a, b| std.bytes.cmp(m.text(a), m.text(b)))
+    let out = std.bytes.Bytes.new()
+    for i in 0..missing.len() {
+        out.push_str(if i == 0 { "[" } else { ", " })
+        push_repr(mut out, m.text(missing[i]))
+    }
+    out.push_str("]")
+    errors.add("scoped extrusion ${m.id_text(step)?} references missing bodies ${owned(out)}")
+}
+
+struct Span { low: f64, high: f64, tapered: bool }
+
+/// The start and end of an extrusion along its axis in mm.
+fn Model.distance_span(m: Model, along: f64, against: Option<f64>, offset: f64, mode: u32) -> Span fails { kit.doc.Stop } {
+    // The mode and the against distance agree, because the constructor checked them.
+    let low = offset
+    let high = offset + along
+    if m.is_str(mode, "one_sided") {
+        low = std.f64.min(offset, offset + along)
+        high = std.f64.max(offset, offset + along)
+    } else {
+        if along <= 0.0 || (against ?? 1.0) <= 0.0 { fail value_error("two sided and symmetric extrusion distances must be positive") }
+        if against is .Some(back) { low = offset - back } else {
+            let half = if m.is_str(mode, "symmetric_full") { along / 2.0 } else { along }
+            low = offset - half
+            high = offset + half
+        }
+    }
+    if !std.f64.is_finite(low) || !std.f64.is_finite(high) || low >= high || !std.f64.is_finite(high - low) {
+        fail value_error("distance extrusion requires finite distinct axial limits")
+    }
+    Span { low, high, tapered: false }
+}
+
+fn Model.optional_control(m: Model, s: Scope, step: u32, d: u32, name: u16, angle: bool) -> Option<f64> fails { kit.doc.Stop } {
+    let id = m.get(d, name)?
+    if id == NULL { .None } else { .Some(m.control(s, step, id, angle)?) }
+}
+
+fn Model.distance_values(m: Model, s: Scope, step: u32, d: u32) -> Span fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "extrusion")? || !m.field_is(step, kit.schema.N_OPERATION, "create")? {
+        fail value_error("distance extrusion requires a create extrusion feature")
+    }
+    let along = m.control(s, step, m.get(d, kit.schema.NP_ALONG_PARAMETER_ID)?, false)?
+    let against: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_AGAINST_PARAMETER_ID, false)?
+    let offset: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_START_OFFSET_ID, false)?
+    let taper: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_TAPER_PARAMETER_ID, true)?
+    let second: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_SECOND_TAPER_ID, true)?
+    let right = 1.5707963267948966
+    if (taper ?? 0.0).abs() >= right || (second ?? 0.0).abs() >= right { fail value_error("distance extrusion taper must be less than a right angle") }
+    let span = m.distance_span(along, against, offset ?? 0.0, m.get(d, kit.schema.NP_SIDE_MODE)?)?
+    Span { low: span.low, high: span.high, tapered: (taper ?? 0.0) != 0.0 || second.is_some() }
+}
+
+fn Model.cut_history(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let targets = m.each(m.get(d, kit.schema.NP_TARGET_BODY_IDS)?, false)?
+    let outputs = m.each(m.get(step, kit.schema.NP_OUTPUT_BODY_IDS)?, false)?
+    let equal = targets.len() == outputs.len()
+    for id in targets { if !m.has(outputs, id) { equal = false } }
+    if !equal {
+        errors.add("distance cut ${m.id_text(step)?} output bodies do not match its targets")
+        return
+    }
+    for id in targets {
+        if m.producers(s, step, id)? != 1 {
+            errors.add("distance cut ${m.id_text(step)?} has no unique prior producer for target body ${m.shown(id)?}")
+            return
+        }
+    }
+}
+
+/// How many inputs of a feature come before it and put out a body.
+fn Model.producers(m: Model, s: Scope, step: u32, body: u32) -> u64 fails { kit.doc.Stop } {
+    let count: u64 = 0
+    for id in m.each(m.get(step, kit.schema.N_INPUT_FEATURE_IDS)?, false)? {
+        let found: Option<u32> = s.ids.of(G_FEATURES).find(m, id)?
+        if found is .Some(source) {
+            if m.field_has(source, kit.schema.NP_OUTPUT_BODY_IDS, body)? && m.before(source, step)? { count += 1 }
+        }
+    }
+    count
+}
+
+fn Model.before(m: Model, a: u32, b: u32) -> bool fails { kit.doc.Stop } {
+    m.compare(m.get(a, kit.schema.N_ORDER)?, m.get(b, kit.schema.N_ORDER)?, "<")? < 0
+}
+
+/// The same question where Python writes it as `a >= b`.
+fn Model.not_before(m: Model, a: u32, b: u32) -> bool fails { kit.doc.Stop } {
+    m.compare(m.get(a, kit.schema.N_ORDER)?, m.get(b, kit.schema.N_ORDER)?, ">=")? >= 0
+}
+
+fn Model.cut_errors(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let known = s.ids.of(G_SKETCHES).has(m, m.get(step, kit.schema.N_SKETCH_ID)?)?
+    for id in m.each(m.get(d, kit.schema.NP_TARGET_BODY_IDS)?, false)? { if !s.ids.of(G_BODIES).has(m, id)? { known = false } }
+    if !known {
+        errors.add("distance cut ${m.id_text(step)?} has missing sketch or body operands")
+        return
+    }
+    m.cut_values(s, step, d) catch { e => note(mut errors, "distance cut ${m.id_text(step)?} is invalid: ", move e, false)? }
+}
+
+fn Model.cut_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "extrusion")? || !m.field_is(step, kit.schema.N_OPERATION, "cut")? {
+        fail value_error("distance cut requires a modifying extrusion feature")
+    }
+    let e = m.get(d, kit.schema.NP_EXTRUSION)?
+    let mode = m.get(e, kit.schema.NP_SIDE_MODE)?
+    let single = m.is_str(mode, "one_sided") && m.field_null(e, kit.schema.NP_AGAINST_PARAMETER_ID)?
+        && m.field_null(e, kit.schema.NP_START_OFFSET_ID)? && m.field_null(e, kit.schema.NP_SECOND_TAPER_ID)?
+    if !single { fail value_error("distance cut currently requires a single profile relative extent") }
+    let along = m.control(s, step, m.get(e, kit.schema.NP_ALONG_PARAMETER_ID)?, false)?
+    let taper: Option<f64> = m.optional_control(s, step, e, kit.schema.NP_TAPER_PARAMETER_ID, true)?
+    if (taper ?? 0.0) != 0.0 { fail value_error("distance cut currently requires an untapered tool") }
+    let _ = m.distance_span(along, .None, 0.0, mode)?
+}
+
+fn Model.move_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "move")? { fail value_error("bound move requires a move feature") }
+    for id in m.each(m.get(d, kit.schema.NP_BODY_SELECTION_IDS)?, false)? {
+        let pick: Option<u32> = s.ids.of(G_SELECTIONS).find(m, id)?
+        let good = m.field_has(step, kit.schema.N_SELECTION_IDS, id)?
+        if good { if pick is .Some(p) { good = m.query_is(p, "kind", "historical_body")? && m.field_has(step, kit.schema.N_INPUT_FEATURE_IDS, m.query(p, "source_feature_id")?)? } else { good = false } }
+        if !good { fail value_error("bound move source body is missing or unlinked") }
+    }
+    for id in m.each(m.get(d, kit.schema.NP_TRANSLATION_PARAMETER_IDS)?, false)? { let _ = m.control(s, step, id, false)? }
+}
+
+/// Python's `query.get(key)` on a selection.
+fn Model.query(m: Model, selection: u32, key: str) -> u32 fails { kit.doc.Stop } {
+    let query = m.get(selection, kit.schema.N_QUERY)?
+    if m.cell(query).tag != .Map { fail crash("a selection query that is no mapping") }
+    m.entry(query, key) ?? NULL
+}
+
+fn Model.query_is(m: Model, selection: u32, key: str, word: str) -> bool fails { kit.doc.Stop } { m.is_str(m.query(selection, key)?, word) }
+
+/// Whether a selection has a path or a query.
+fn Model.is_resolved(m: Model, selection: Option<u32>) -> bool fails { kit.doc.Stop } {
+    if selection is .Some(node) { return m.truth(m.get(node, kit.schema.N_PATH)?) || m.truth(m.get(node, kit.schema.N_QUERY)?) }
+    false
+}
+
+fn Model.plane_revolve_errors(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "revolution")? { errors.add("feature ${m.id_text(step)?} is not a revolution") }
+    let axis = m.get(d, kit.schema.NP_AXIS_SELECTION_ID)?
+    let planes = m.each(m.get(d, kit.schema.NP_PLANE_SELECTION_IDS)?, false)?
+    let links: Vec<u32> = [axis]
+    push_links(mut links, planes)
+    for id in links {
+        if !m.field_has(step, kit.schema.N_SELECTION_IDS, id)? { errors.add("plane revolution ${m.id_text(step)?} has an unlinked selection ${m.shown(id)?}") }
+    }
+    if !m.is_resolved(s.ids.of(G_SELECTIONS).find(m, axis)?)? { errors.add("plane revolution ${m.id_text(step)?} has an unresolved axis selection") }
+    let targets: Vec<u32> = []
+    for id in planes {
+        let selected: Option<u32> = s.ids.of(G_SELECTIONS).find(m, id)?
+        let target: Option<u32> = .None
+        if selected is .Some(node) {
+            let path = m.get(node, kit.schema.N_PATH)?
+            if m.truth(path) {
+                let items = m.each(path, false)?
+                let last = items[items.len() - 1]
+                let id = m.get(last, kit.schema.N_ENTITY_ID)?
+                if m.field_is(last, kit.schema.N_ENTITY_KIND, "support_plane")? && s.ids.of(G_PLANES).has(m, id)? { target = .Some(id) }
+            }
+        }
+        if target is .Some(plane) {
+            if m.has(targets, plane) { errors.add("plane revolution ${m.id_text(step)?} repeats a support plane") }
+            targets.push(plane)
+        } else { errors.add("plane revolution ${m.id_text(step)?} has an unresolved plane selection ${m.shown(id)?}") }
+    }
+}
+
+fn Model.linked_angle(m: Model, s: Scope, step: u32, id: u32) -> u32 fails { kit.doc.Stop } {
+    let found: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+    let p = found ?? 0
+    if !m.field_has(step, kit.schema.N_PARAMETER_IDS, id)? || found.is_none() || !m.same(m.get(p, kit.schema.N_OWNER_ID)?, m.get(step, kit.schema.N_ID)?) {
+        fail value_error("has an unlinked or unowned angle parameter ${m.shown(id)?}")
+    }
+    let v = m.get(p, kit.schema.N_VALUE)?
+    let number = m.get(v, kit.schema.N_VALUE)?
+    if !m.field_is(v, kit.schema.N_KIND, "angle")? || !m.field_is(v, kit.schema.N_UNIT, "rad")? || !m.is_plain_number(number) {
+        fail value_error("requires a numeric angle in rad for parameter ${m.shown(id)?}")
+    }
+    number
+}
+
+fn Model.angular_errors(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "revolution")? { errors.add("feature ${m.id_text(step)?} is not a revolution") }
+    let axis = m.get(d, kit.schema.NP_AXIS_SELECTION_ID)?
+    if !m.field_has(step, kit.schema.N_SELECTION_IDS, axis)? { errors.add("angular revolution ${m.id_text(step)?} has an unlinked axis selection") }
+    if !m.is_resolved(s.ids.of(G_SELECTIONS).find(m, axis)?)? { errors.add("angular revolution ${m.id_text(step)?} has an unresolved axis selection") }
+    m.angle_span(s, step, d) catch { e => note(mut errors, "angular revolution ${m.id_text(step)?} has invalid angles: ", move e, false)? }
+}
+
+fn Model.angle_span(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let along_node = m.linked_angle(s, step, m.get(d, kit.schema.NP_ALONG_PARAMETER_ID)?)?
+    let against_id = m.get(d, kit.schema.NP_AGAINST_PARAMETER_ID)?
+    let against_node = if against_id == NULL { NULL } else { m.linked_angle(s, step, against_id)? }
+    if !m.in_range(along_node)? || (against_node != NULL && !m.in_range(against_node)?) { fail value_error("angular revolution angles must be finite numbers") }
+    let along = m.real(along_node)?
+    let against = if against_node == NULL { 0.0 } else { m.real(against_node)? }
+    let mode = m.get(d, kit.schema.NP_SIDE_MODE)?
+    let low = -against
+    let high = along
+    if m.is_str(mode, "one_sided") {
+        low = std.f64.min(0.0, along)
+        high = std.f64.max(0.0, along)
+    }
+    else if m.is_str(mode, "symmetric_full") {
+        if along <= 0.0 { fail value_error("symmetric full angular revolution requires one positive total angle") }
+        low = -along / 2.0
+        high = along / 2.0
+    } else {
+        if against <= 0.0 || along <= 0.0 { fail value_error("two sided and symmetric angular revolution angles must be positive") }
+        if m.is_str(mode, "symmetric") && (along - against).abs() > 1e-10 { fail value_error("symmetric angular revolution angles must agree") }
+    }
+    let sweep = high - low
+    if sweep <= 1e-9 || sweep > 6.283185307179586 + 1e-10 { fail value_error("angular revolution sweep must exceed tolerance and span at most one turn") }
+}
+
+fn Model.scale_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "scale")? { fail value_error("bound scale requires a scale feature") }
+    let selections = s.ids.of(G_SELECTIONS)
+    let center = m.get(d, kit.schema.NP_CENTER_SELECTION_ID)?
+    let found: Option<u32> = selections.find(m, center)?
+    let good = false
+    if found is .Some(node) {
+        let point = m.get(node, kit.schema.N_POINT)?
+        good = point != NULL && m.finite_fields(point, [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z])?
+    }
+    if !good { fail value_error("scale requires a finite selected center") }
+    let picks: Vec<u32> = [center]
+    push_links(mut picks, m.each(m.get(d, kit.schema.NP_BODY_SELECTION_IDS)?, true)?)
+    for id in picks {
+        if !m.field_has(step, kit.schema.N_SELECTION_IDS, id)? || !selections.has(m, id)? { fail value_error("scale has an unlinked selection") }
+    }
+    for id in m.each(m.get(d, kit.schema.NP_FACTOR_PARAMETER_IDS)?, false)? {
+        let known: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+        let p = known ?? 0
+        if known.is_none() || !m.same(m.get(p, kit.schema.N_OWNER_ID)?, m.get(step, kit.schema.N_ID)?) || !m.field_has(step, kit.schema.N_PARAMETER_IDS, id)? {
+            fail value_error("scale factor parameter is missing or unowned")
+        }
+        let v = m.get(p, kit.schema.N_VALUE)?
+        let fine = m.is_record(v, kit.schema.T_PARAMETER_VALUE)
+        if fine { fine = m.field_is(v, kit.schema.N_KIND, "number")? && !m.truth(m.get(v, kit.schema.N_UNIT)?) }
+        if fine { fine = m.is_positive(m.get(v, kit.schema.N_VALUE)?)? }
+        if !fine { fail value_error("scale factors must be finite positive dimensionless numbers") }
+    }
+}
+
+/// Whether a value is a plain finite number above zero.
+fn Model.is_positive(m: Model, node: u32) -> bool fails { kit.doc.Stop } { m.is_plain_number(node) && m.in_range(node)? && m.real(node)? > 0.0 }
+
+fn Model.thin_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let ids = [m.get(d, kit.schema.NP_DEPTH_PARAMETER_ID)?, m.get(d, kit.schema.NP_FIRST_WALL_PARAMETER_ID)?, m.get(d, kit.schema.NP_SECOND_WALL_PARAMETER_ID)?]
+    if !m.field_is(step, kit.schema.N_KIND, "extrusion")? || !m.field_is(step, kit.schema.N_OPERATION, "create")? || !m.field_equals(step, kit.schema.N_PARAMETER_IDS, ids)? {
+        fail value_error("thin extrusion requires ordered owned create controls")
+    }
+    let sizes: Vec<f64> = []
+    for id in ids {
+        let known: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+        if known.is_none() || !m.field_is(known ?? 0, kit.schema.N_ROLE, "driving")? { fail value_error("thin extrusion requires source proven driving controls") }
+        sizes.push(m.control(s, step, id, false)?)
+    }
+    if sizes[0] <= 0.0 || sizes[1] <= 0.0 || sizes[2] < 0.0 { fail value_error("thin extrusion depths and wall widths have invalid signs") }
+    let sketch: Option<u32> = m.find_sketch(s, step)?
+    let p = sketch ?? 0
+    if sketch.is_none() || m.truth(m.get(p, kit.schema.N_SUPPRESSED)?) || m.truth(m.get(p, kit.schema.N_CLOSED_PROFILE_ENTITY_IDS)?) {
+        fail value_error("thin extrusion requires its actual open sketch")
+    }
+    let frame: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(p, kit.schema.N_SUPPORT_PLANE_ID)?)?
+    if frame.is_none() { fail value_error("thin extrusion requires its actual support frame") }
+    let _ = m.ext_frame(m.get(frame ?? 0, kit.schema.N_TRANSFORM)?)?
+    let wanted = m.get(d, kit.schema.NP_PROFILE_ENTITY_ID)?
+    let count: u64 = 0
+    let line = NULL
+    for entity in m.each(m.get(p, kit.schema.N_ENTITIES)?, false)? {
+        if !m.same(m.get(entity, kit.schema.N_ID)?, wanted) { continue }
+        count += 1
+        line = entity
+    }
+    let good = count == 1
+    if good { good = !m.truth(m.get(line, kit.schema.N_CONSTRUCTION)?) && m.is_record(m.get(line, kit.schema.N_GEOMETRY)?, kit.schema.T_LINE_GEOMETRY) }
+    if !good { fail value_error("thin extrusion requires one selected nonconstruction line") }
+    let shape = m.get(line, kit.schema.N_GEOMETRY)?
+    let start = m.get(shape, kit.schema.N_START)?
+    let end = m.get(shape, kit.schema.N_END)?
+    let flat = m.finite_fields(start, [kit.schema.N_X, kit.schema.N_Y])? && m.finite_fields(end, [kit.schema.N_X, kit.schema.N_Y])?
+    if flat {
+        let dx = m.real(m.get(end, kit.schema.N_X)?)? - m.real(m.get(start, kit.schema.N_X)?)?
+        let dy = m.real(m.get(end, kit.schema.N_Y)?)? - m.real(m.get(start, kit.schema.N_Y)?)?
+        if dx == 0.0 && dy == 0.0 { flat = false }
+    }
+    if !flat { fail value_error("thin extrusion profile must be a finite nonzero line") }
+}
+
+/// The sketch a feature names. Python looks up empty text when it names none.
+fn Model.find_sketch(m: Model, s: Scope, step: u32) -> Option<u32> fails { kit.doc.Stop } {
+    let id = m.get(step, kit.schema.N_SKETCH_ID)?
+    s.ids.of(G_SKETCHES).find(m, if m.truth(id) { id } else { NO_TEXT })?
+}
+
+/// Whether every coordinate of two vectors is this close as a distance.
+fn Model.near(m: Model, a: [f64; 3], node: u32, tolerance: f64) -> bool fails { kit.doc.Stop } {
+    let b = m.ext_vector(node)?
+    hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) <= tolerance
+}
+
+fn along(a: [f64; 3], p: f64, b: [f64; 3], q: f64) -> [f64; 3] { [a[0] * p + b[0] * q, a[1] * p + b[1] * q, a[2] * p + b[2] * q] }
+
+/// Checks a frame that Python derives. `GetExtFrame` fails on it in the same cases.
+fn frame_ok(origin: [f64; 3], a: [f64; 3], b: [f64; 3], n: [f64; 3]) -> bool {
+    for v in [origin, a, b, n] { for x in v { if !std.f64.is_finite(x) { return false } } }
+    if !is_unit(a) || !is_unit(b) || !is_unit(n) || dot(a, b).abs() > 1e-9 { return false }
+    let cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    for i in 0..3u64 { if (cross[i] - n[i]).abs() > 1e-9 { return false } }
+    true
+}
+
+fn Model.plane_control(m: Model, s: Scope, step: u32, id: u32, angle: bool) -> f64 fails { kit.doc.Stop } {
+    let known: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+    if known.is_none() { fail value_error("construction plane parameter ${m.shown(id)?} is missing") }
+    let shown = m.shown(id)?
+    m.control(s, step, id, angle) catch {
+        e => fail instead(move e, "construction plane parameter ${shown} needs an owned finite ${if angle { "angle" } else { "length" }}")
+    }
+}
+
+fn Model.datum_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let found: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(d, kit.schema.NP_SUPPORT_PLANE_ID)?)?
+    if found.is_none() { fail value_error("construction plane is missing its support frame") }
+    let actual = m.get(found ?? 0, kit.schema.N_TRANSFORM)?
+    let _ = m.ext_frame(actual)?
+    if !m.field_is(step, kit.schema.N_KIND, "reference")? { fail value_error("construction plane requires a reference feature") }
+    if m.plane_control(s, step, m.get(d, kit.schema.NP_OFFSET_PARAMETER_ID)?, false)? != 0.0 { fail value_error("construction plane inactive offset must be zero") }
+    let frame = m.get(d, kit.schema.NP_REFERENCE_FRAME)?
+    let angle = m.field_is(d, kit.schema.NP_METHOD, "angle")?
+    let scalar = m.plane_control(s, step, m.get(d, kit.schema.NP_SCALAR_PARAMETER_ID)?, angle)?
+    let origin = m.ext_vector(m.get(frame, kit.schema.N_ORIGIN)?)?
+    let x = m.ext_vector(m.get(frame, kit.schema.N_X_AXIS)?)?
+    let y = m.ext_vector(m.get(frame, kit.schema.N_Y_AXIS)?)?
+    let z = m.ext_vector(m.get(frame, kit.schema.N_Z_AXIS)?)?
+    if angle {
+        // Only tolerances of 1e-9 and more see these values, so the last bit of sine and cosine does not matter.
+        let c = scalar.cos()
+        let v = scalar.sin()
+        let up = along(y, c, z, v)
+        z = along(z, c, y, -v)
+        y = up
+    } else { origin = along(origin, 1.0, z, scalar) }
+    if !frame_ok(origin, x, y, z) { fail value_error("construction plane derived frame is invalid") }
+    let place = if angle { 1e-8 } else { 1e-9 }
+    let turn = if angle { 1e-9 } else { 1e-10 }
+    let good = m.near(origin, m.get(actual, kit.schema.N_ORIGIN)?, place)? && m.near(x, m.get(actual, kit.schema.N_X_AXIS)?, turn)?
+        && m.near(y, m.get(actual, kit.schema.N_Y_AXIS)?, turn)? && m.near(z, m.get(actual, kit.schema.N_Z_AXIS)?, turn)?
+    if !good { fail value_error("construction plane controls disagree with its support frame") }
+}
+
+fn Model.offset_plane_graph(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let plane = m.get(d, kit.schema.NP_SUPPORT_PLANE_ID)?
+    let outputs: u64 = 0
+    let own = false
+    for other in m.items(s.document, kit.schema.N_FEATURE_TIMELINE)? {
+        // Python walks a dict, which keeps only the last feature with an id.
+        if (s.ids.of(G_FEATURES).find(m, m.get(other, kit.schema.N_ID)?)? ?? 0) != other { continue }
+        let support: Option<u32> = m.plane_output(m.get(other, kit.schema.N_DEFINITION)?)?
+        if support is .Some(id) {
+            if m.same(id, plane) {
+                outputs += 1
+                own = other == step
+            }
+        }
+    }
+    let inputs = m.get(step, kit.schema.N_INPUT_FEATURE_IDS)?
+    let parent: Option<u32> = .None
+    if m.length(inputs)? == 1 { parent = s.ids.of(G_FEATURES).find(m, m.each(inputs, false)?[0])? }
+    if parent.is_none() || outputs != 1 || !own {
+        errors.add("offset plane ${m.id_text(step)?} requires one input and a unique declared output")
+        return
+    }
+    let p = parent ?? 0
+    let base = m.get(p, kit.schema.N_DEFINITION)?
+    let good = m.field_is(p, kit.schema.N_KIND, "reference")? && !m.truth(m.get(p, kit.schema.N_SUPPRESSED)?)
+        && !m.truth(m.get(p, kit.schema.N_CONFIGURATION_STATES)?)
+    if good { good = !m.not_before(p, step)? && !m.is_record(base, kit.schema.T_OFFSET_PLANE) }
+    if good && m.is_record(base, kit.schema.T_REFERENCE_PLANE_FEATURE) {
+        good = m.same(m.get(base, kit.schema.N_SUPPORT_PLANE_ID)?, m.get(d, kit.schema.NP_REFERENCE_PLANE_ID)?)
+    }
+    if !good {
+        errors.add("offset plane ${m.id_text(step)?} requires an earlier unchained reference input")
+        return
+    }
+    let offset = m.get(d, kit.schema.NP_OFFSET_PARAMETER_ID)?
+    for config in m.items(s.document, kit.schema.N_CONFIGURATIONS)? {
+        let touched = false
+        for change in m.each(m.get(config, kit.schema.N_OVERRIDES)?, false)? { if m.same(m.get(change, kit.schema.N_PARAMETER_ID)?, offset) { touched = true } }
+        if touched || m.field_has(config, kit.schema.N_SUPPRESSED_FEATURE_IDS, m.get(step, kit.schema.N_ID)?)?
+            || m.field_has(config, kit.schema.N_SUPPRESSED_FEATURE_IDS, m.get(p, kit.schema.N_ID)?)? {
+            errors.add("offset plane ${m.id_text(step)?} has unsupported configuration state")
+            return
+        }
+    }
+}
+
+/// The support plane that a reference plane definition puts out.
+fn Model.plane_output(m: Model, d: u32) -> Option<u32> fails { kit.doc.Stop } {
+    if m.is_record(d, kit.schema.T_OFFSET_PLANE) { return .Some(m.get(d, kit.schema.NP_SUPPORT_PLANE_ID)?) }
+    if m.is_record(d, kit.schema.T_REFERENCE_PLANE_FEATURE) { return .Some(m.get(d, kit.schema.N_SUPPORT_PLANE_ID)?) }
+    .None
+}
+
+fn Model.offset_plane_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let offset = m.get(d, kit.schema.NP_OFFSET_PARAMETER_ID)?
+    let parameter: Option<u32> = s.ids.of(G_PARAMETERS).find(m, offset)?
+    let parent: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(d, kit.schema.NP_REFERENCE_PLANE_ID)?)?
+    let own: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(d, kit.schema.NP_SUPPORT_PLANE_ID)?)?
+    let good = m.field_is(step, kit.schema.N_KIND, "reference")? && !m.truth(m.get(step, kit.schema.N_SUPPRESSED)?)
+        && !m.truth(m.get(step, kit.schema.N_CONFIGURATION_STATES)?) && m.field_equals(step, kit.schema.N_PARAMETER_IDS, [offset])?
+        && m.field_null(step, kit.schema.N_SKETCH_ID)? && m.field_null(step, kit.schema.N_OPERATION)?
+        && !m.truth(m.get(step, kit.schema.NP_OUTPUT_BODY_IDS)?) && !m.truth(m.get(step, kit.schema.N_SELECTION_IDS)?)
+        && parent.is_some() && own.is_some() && parameter.is_some()
+    if good { good = m.field_is(parameter ?? 0, kit.schema.N_ROLE, "driving")? && m.field_null(parameter ?? 0, kit.schema.N_EXPRESSION)? }
+    if !good { fail value_error("offset plane requires one owned driving control and actual parent") }
+    let magnitude = m.control(s, step, offset, false)?
+    if magnitude <= 0.0 { fail value_error("offset plane requires a positive offset") }
+    let base = m.get(parent ?? 0, kit.schema.N_TRANSFORM)?
+    let frame = m.ext_frame(base)?
+    let o = frame.origin
+    let n = frame.normal
+    let origin = [o[0] + magnitude * n[0], o[1] + magnitude * n[1], o[2] + magnitude * n[2]]
+    for x in origin { if !std.f64.is_finite(x) { fail value_error("plane extrusion vectors must contain finite numbers") } }
+    let plane = own ?? 0
+    let actual = m.get(plane, kit.schema.N_TRANSFORM)?
+    let _ = m.ext_frame(actual)?
+    if !m.same(m.get(plane, kit.schema.N_OFFSET_PARAMETER_ID)?, offset) { fail value_error("offset plane support lost its actual control") }
+    let close = m.field_null(plane, kit.schema.N_SUPPORT_SELECTION_ID)? && m.near(origin, m.get(actual, kit.schema.N_ORIGIN)?, 1e-8)?
+    if close {
+        for name in [kit.schema.N_X_AXIS, kit.schema.N_Y_AXIS, kit.schema.N_Z_AXIS] {
+            if !m.near(m.ext_vector(m.get(base, name)?)?, m.get(actual, name)?, 1e-10)? { close = false }
+        }
+    }
+    if !close { fail value_error("offset plane live control disagrees with its complete frame") }
+}
+
+fn Model.plane_extrude_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "extrusion")? || !m.field_is(step, kit.schema.N_OPERATION, "create")? {
+        fail value_error("plane extrusion requires a create extrusion feature")
+    }
+    let sketch: Option<u32> = m.find_sketch(s, step)?
+    if sketch.is_none() || !m.same(m.get(sketch ?? 0, kit.schema.N_ID)?, m.get(step, kit.schema.N_SKETCH_ID)?) { fail value_error("plane extrusion requires a profile sketch") }
+    let profile: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(sketch ?? 0, kit.schema.N_SUPPORT_PLANE_ID)?)?
+    if profile.is_none() { fail value_error("plane extrusion requires a profile sketch frame") }
+    let pick_id = m.get(d, kit.schema.NP_PLANE_SELECTION_ID)?
+    let pick: Option<u32> = s.ids.of(G_SELECTIONS).find(m, pick_id)?
+    let linked = m.field_has(step, kit.schema.N_SELECTION_IDS, pick_id)? && pick.is_some()
+    if linked { linked = m.length(m.get(pick ?? 0, kit.schema.N_PATH)?)? == 1 }
+    if !linked { fail value_error("plane extrusion requires a linked local support plane selection") }
+    let element = m.each(m.get(pick ?? 0, kit.schema.N_PATH)?, false)?[0]
+    let direct = m.is_record(element, kit.schema.T_SELECTION_PATH_ELEMENT)
+    if direct { direct = m.field_is(element, kit.schema.N_ENTITY_KIND, "support_plane")? && !m.truth(m.get(element, kit.schema.N_SUBELEMENT)?) }
+    if !direct { fail value_error("plane extrusion selection must directly identify a support plane") }
+    let limit: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(element, kit.schema.N_ENTITY_ID)?)?
+    if limit.is_none() { fail value_error("plane extrusion selection references a missing support plane") }
+    let from = m.ext_frame(m.get(profile ?? 0, kit.schema.N_TRANSFORM)?)?
+    let to = m.ext_frame(m.get(limit ?? 0, kit.schema.N_TRANSFORM)?)?
+    let axis = m.ext_axis(m.get(d, kit.schema.NP_DIRECTION)?)?
+    let cosine = dot(axis, to.normal)
+    let parallel = (cosine - 1.0).abs() <= 1e-9
+    for i in 0..3u64 { if (axis[i] - from.normal[i]).abs() > 1e-9 || (axis[i] - to.normal[i]).abs() > 1e-9 { parallel = false } }
+    if !parallel { fail value_error("plane extrusion requires parallel co-directed plane and extrusion normals") }
+    let n = to.normal
+    let gap = [to.origin[0] - from.origin[0], to.origin[1] - from.origin[1], to.origin[2] - from.origin[2]]
+    let station = dot(n, gap) / cosine
+    if !std.f64.is_finite(station) || station <= 1e-8 { fail value_error("plane extrusion selected plane must be finite and forward from the profile") }
+    let offset = m.control(s, step, m.get(d, kit.schema.NP_OFFSET_PARAMETER_ID)?, false)?
+    if offset < 0.0 { fail value_error("plane extrusion selected-plane offset must be nonnegative") }
+    let taper: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_TAPER_PARAMETER_ID, true)?
+    if (taper ?? 0.0) != 0.0 { fail value_error("plane extrusion requires zero taper") }
+    let end = station + offset
+    let length: Option<f64> = m.optional_control(s, step, d, kit.schema.NP_LENGTH_PARAMETER_ID, false)?
+    let low = if length.is_some() { end } else { 0.0 }
+    let high = if length is .Some(size) { end + size } else { end }
+    if !std.f64.is_finite(high) || high - low <= 1e-8 { fail value_error("plane extrusion requires finite and positively separated limits") }
+}

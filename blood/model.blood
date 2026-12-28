@@ -1,0 +1,228 @@
+namespace kit.model
+
+/// What a cell holds. `Enum` is also text to Python, so it equals a `Text` with the same value.
+@derive(Copy, Eq)
+pub enum Tag { Null, False, True, Int, Big, Real, Text, Enum, Bytes, Tuple, List, Set, FrozenSet, Map, Record }
+
+/// One value. `at` is the number's bits, the first byte of text, or the first link of a container.
+/// `size` counts bytes, items, map entries or record fields. `kind` is a record or enum type number.
+@derive(Copy)
+pub struct Cell { tag: Tag, kind: u16 = 0, size: u32 = 0, at: u64 = 0 }
+
+/// Text at or past this offset is in `extra`, not in `source`.
+const EXTRA: u64 = 1099511627776
+
+/// A document as a flat table of cells. A node is its index in `cells`.
+/// A record has one link per constructor field, in the order of `kit.schema`, so a field is changed with `set`.
+/// Map entries are pairs of links: key, then value. Nodes may be shared, so change links, not cells.
+/// Text is UTF-8, except that a lone surrogate from a JSON escape keeps its three-byte form.
+pub struct Model {
+    source: Vec<u8>
+    extra: Vec<u8>
+    cells: Vec<Cell>
+    links: Vec<u32>
+    /// Node of each default value that was needed so far, or 0.
+    defaults: Vec<u32>
+    /// The items of text, bytes and mappings that stand where a tuple belongs.
+    spreads: Vec<Spread>
+    root: u32 = 0
+    /// Whether this came from another reader's document, whose mappings are sorted here.
+    is_derived: bool = false
+}
+
+struct Spread { node: u32, at: u64, size: u64 }
+
+pub const NULL: u32 = 0
+pub const FALSE: u32 = 1
+pub const TRUE: u32 = 2
+pub const NO_ITEMS: u32 = 3
+pub const NO_ENTRIES: u32 = 4
+pub const NO_TEXT: u32 = 5
+
+pub fn Model.new(move source: Vec<u8>) -> Model {
+    let m = Model { source: move source, extra: [], cells: [], links: [], defaults: [], spreads: [] }
+    m.cells.push(Cell { tag: .Null })
+    m.cells.push(Cell { tag: .False })
+    m.cells.push(Cell { tag: .True })
+    m.cells.push(Cell { tag: .Tuple })
+    m.cells.push(Cell { tag: .Map })
+    m.cells.push(Cell { tag: .Text })
+    for _ in 0..kit.schema.DEFAULTS.len() { m.defaults.push(0) }
+    move m
+}
+
+/// Python stops with a traceback here, which this port reports as not covered.
+pub fn crash(what: str) -> kit.doc.Stop { kit.doc.Stop.Unported { why: "a document that crashes Python (${what})" } }
+
+pub fn failed(kind: str, message: str) -> kit.doc.Stop { kit.doc.Stop.Failed { kind: kind.clone(), message: message.clone() } }
+
+pub fn Model.cell(m: Model, node: u32) -> Cell { m.cells[node.to_u64()] }
+
+pub fn Model.bytes_at(m: Model, at: u64, size: u64) -> [u8] from { m } {
+    if at >= EXTRA { m.extra[at - EXTRA..at - EXTRA + size] } else { m.source[at..at + size] }
+}
+
+/// The bytes of a `Text`, `Big` or `Enum`, or the base64 text of a `Bytes`.
+pub fn Model.text(m: Model, node: u32) -> [u8] from { m } {
+    let c = m.cells[node.to_u64()]
+    m.bytes_at(c.at, c.size.to_u64())
+}
+
+/// The links of a container: items, map keys and values in turn, or record fields.
+pub fn Model.links_of(m: Model, node: u32) -> [u32] from { m } {
+    let c = m.cells[node.to_u64()]
+    let count = match c.tag {
+        .Tuple | .List | .Set | .FrozenSet | .Record => c.size.to_u64(),
+        .Map => c.size.to_u64() * 2,
+        _ => 0u64,
+    }
+    if count == 0 { m.links[0..0] } else { m.links[c.at..c.at + count] }
+}
+
+pub fn Model.is_record(m: Model, node: u32, kind: u16) -> bool {
+    let c = m.cells[node.to_u64()]
+    c.tag == .Record && c.kind == kind
+}
+
+pub fn Model.is_text(m: Model, node: u32) -> bool {
+    let tag = m.cells[node.to_u64()].tag
+    tag == .Text || tag == .Enum
+}
+
+/// Whether a node is text with this value. An enum member counts, as it does in Python.
+pub fn Model.is_str(m: Model, node: u32, want: str) -> bool {
+    let bytes: [u8] = want
+    m.is_text(node) && m.text(node) == bytes
+}
+
+/// The slot of an attribute in a record type, if it has it.
+pub fn slot(kind: u16, name: u16) -> Option<u64> {
+    let from = kit.schema.FIELD_FROM[kind.to_u64()].to_u64()
+    let to = kit.schema.FIELD_FROM[kind.to_u64() + 1].to_u64()
+    for i in from..to { if kit.schema.FIELD_NAME[i] == name { return .Some(i - from) } }
+    .None
+}
+
+/// Reads an attribute. A value that has none crashes Python.
+pub fn Model.get(m: Model, node: u32, name: u16) -> u32 fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    if c.tag == .Record {
+        if slot(c.kind, name) is .Some(i) { return m.links[c.at + i] }
+        // A material alone keeps its id under another field name.
+        if c.kind == kit.schema.T_MATERIAL_RECORD && name == kit.schema.N_ID { return m.get(node, kit.schema.NP_ENTITY_ID)? }
+    }
+    fail crash("no attribute ${kit.schema.NAMES[name.to_u64()]}")
+}
+
+/// Changes a field of a record in place.
+pub fn Model.set(mut m: Model, node: u32, name: u16, value: u32) fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    if c.tag == .Record {
+        if slot(c.kind, name) is .Some(i) {
+            m.links[c.at + i] = value
+            return
+        }
+    }
+    fail crash("no attribute ${kit.schema.NAMES[name.to_u64()]}")
+}
+
+/// The items of a tuple field that code loops over.
+pub fn Model.items(m: Model, node: u32, name: u16) -> [u32] from { m } fails { kit.doc.Stop } {
+    m.each(m.get(node, name)?, false)?
+}
+
+/// The value of a map entry, if there is one.
+pub fn Model.entry(m: Model, map: u32, key: str) -> Option<u32> {
+    let links = m.links_of(map)
+    if m.cells[map.to_u64()].tag != .Map { return .None }
+    let i: u64 = 0
+    while i < links.len() {
+        if m.is_str(links[i], key) { return .Some(links[i + 1]) }
+        i += 2
+    }
+    .None
+}
+
+/// Appends a slice of nodes.
+fn push_links(mut out: Vec<u32>, more: [u32]) {
+    out.reserve(more.len())
+    for node in more { out.push(node) }
+}
+
+/// The bytes of a text.
+fn raw(text: str) -> [u8] from { text } {
+    let bytes: [u8] = text
+    bytes
+}
+
+pub fn Model.add(mut m: Model, cell: Cell) -> u32 {
+    let node = m.cells.len().to_u32()
+    m.cells.push(cell)
+    node
+}
+
+pub fn Model.add_text(mut m: Model, text: [u8]) -> u32 {
+    let at = EXTRA + m.extra.len()
+    m.extra.push_bytes(text)
+    m.add(Cell { tag: .Text, size: text.len().to_u32(), at })
+}
+
+pub fn Model.add_int(mut m: Model, value: i64) -> u32 { m.add(Cell { tag: .Int, at: value.to_u64() }) }
+
+pub fn Model.add_real(mut m: Model, value: f64) -> u32 { m.add(Cell { tag: .Real, at: value.to_bits() }) }
+
+pub fn Model.add_bool(_m: Model, value: bool) -> u32 { if value { TRUE } else { FALSE } }
+
+/// Adds a tuple, list or set of nodes, or a map of key and value nodes in turn.
+pub fn Model.add_group(mut m: Model, tag: Tag, links: [u32]) -> u32 {
+    let at = m.links.len()
+    push_links(mut m.links, links)
+    let size = if tag == .Map { links.len() / 2 } else { links.len() }
+    m.add(Cell { tag, size: size.to_u32(), at })
+}
+
+/// Adds a record. `links` has one node per constructor field.
+pub fn Model.add_record(mut m: Model, kind: u16, links: [u32]) -> u32 {
+    let at = m.links.len()
+    push_links(mut m.links, links)
+    m.add(Cell { tag: .Record, kind, size: links.len().to_u32(), at })
+}
+
+/// Adds an enum member by type and value. The value must be one of the type's own.
+pub fn Model.add_enum(mut m: Model, kind: u16, value: str) -> u32 {
+    let node = m.add_text(value)
+    let c = m.cells[node.to_u64()]
+    m.cells[node.to_u64()] = Cell { tag: .Enum, kind, ..c }
+    node
+}
+
+/// Copies a record so that a change does not reach other places that share it.
+pub fn Model.duplicate(mut m: Model, node: u32) -> u32 {
+    let c = m.cells[node.to_u64()]
+    let links = m.links_of(node).to_vec()
+    if c.tag == .Record { m.add_record(c.kind, links) } else { m.add_group(c.tag, links) }
+}
+
+/// Python's truth of a value. Records have no length, so they are always true.
+pub fn Model.truth(m: Model, node: u32) -> bool {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Null | .False => false,
+        .True | .Record | .Big => true,
+        .Int => c.at != 0,
+        .Real => std.f64.from_bits(c.at) != 0.0,
+        _ => c.size > 0,
+    }
+}
+
+/// A number as a float. `Big` has none here, because Python's math functions may overflow on it.
+pub fn Model.number(m: Model, node: u32) -> Option<f64> {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .False => .Some(0.0),
+        .True => .Some(1.0),
+        .Int => .Some(c.at.to_i64().to_f64()),
+        .Real => .Some(std.f64.from_bits(c.at)),
+        _ => .None,
+    }
+}

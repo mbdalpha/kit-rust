@@ -1,0 +1,302 @@
+namespace kit.model
+
+fn Model.hole_values(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let good = m.field_is(step, kit.schema.N_KIND, "hole")? && m.field_is(step, kit.schema.N_OPERATION, "cut")? && m.get(step, kit.schema.N_SUPPRESSED)? == FALSE
+        && m.field_null(step, kit.schema.N_SKETCH_ID)? && !m.truth(m.get(step, kit.schema.NP_OUTPUT_BODY_IDS)?)
+    if !good { fail value_error("bound hole requires the unsuppressed partial cut profile without an invented sketch or current output body") }
+    let diameter = m.control(s, step, m.get(d, kit.schema.NP_DIAMETER_PARAMETER_ID)?, false)?
+    let depth = m.control(s, step, m.get(d, kit.schema.NP_DEPTH_PARAMETER_ID)?, false)?
+    let tip = m.control(s, step, m.get(d, kit.schema.NP_TIP_ANGLE_PARAMETER_ID)?, true)?
+    if diameter <= 0.0 || depth <= 0.0 || tip != 3.141592653589793 { fail value_error("bound hole requires positive diameter depth and the qualified flat tip") }
+    let bodies = m.each(m.get(d, kit.schema.NP_BODY_SELECTION_IDS)?, true)?
+    let picks: Vec<u32> = []
+    push_links(mut picks, bodies)
+    picks.push(m.get(d, kit.schema.NP_SUPPORT_SELECTION_ID)?)
+    picks.push(m.get(d, kit.schema.NP_POSITION_SELECTION_ID)?)
+    let linked = bodies.len() == 1
+    let nodes: Vec<u32> = []
+    if linked {
+        for id in picks {
+            let found: Option<u32> = s.ids.of(G_SELECTIONS).find(m, id)?
+            if !m.field_has(step, kit.schema.N_SELECTION_IDS, id)? || found.is_none() {
+                linked = false
+                break
+            }
+            nodes.push(found ?? 0)
+        }
+    }
+    if !linked { fail value_error("bound hole requires one linked historical body support and point") }
+    let body = nodes[0]
+    let support = nodes[1]
+    let position = nodes[2]
+    let source = m.query(body, "source_feature_id")?
+    let identity = m.query(body, "source_body_identity")?
+    let lineage = m.query_is(body, "kind", "historical_body")? && m.is_text(source)
+    if lineage { lineage = m.field_has(step, kit.schema.N_INPUT_FEATURE_IDS, source)? && m.cell(identity).tag == .Map && m.truth(identity) }
+    if !lineage { fail value_error("bound hole body has no exact historical source lineage") }
+    let owned = m.query_is(support, "kind", "historical_face")? && m.same(m.query(support, "body_selection_id")?, m.get(body, kit.schema.N_ID)?)
+        && m.same(m.query(support, "source_feature_id")?, source) && m.same(m.query(support, "source_body_identity")?, identity)
+    if !owned { fail value_error("bound hole support belongs to another role body recipe or source state") }
+    let placed = m.query_is(position, "kind", "point_on_historical_face")? && m.query_is(position, "position_mode", "non_associative_point")?
+        && m.same(m.query(position, "support_selection_id")?, m.get(support, kit.schema.N_ID)?)
+        && m.same(m.query(position, "source_feature_id")?, source) && m.same(m.query(position, "source_body_identity")?, identity)
+    if !placed { fail value_error("bound hole position has another association support or historical source") }
+    m.hole_pose(d, support, position)?
+}
+
+fn Model.hole_pose(m: Model, d: u32, support: u32, position: u32) fails { kit.doc.Stop } {
+    let frame = m.query(support, "frame")?
+    let offset = m.query(position, "support_uv_mm")?
+    let point = m.get(position, kit.schema.N_POINT)?
+    if !m.is_record(frame, kit.schema.T_TRANSFORM) || !m.is_record(offset, kit.schema.T_VECTOR2) || point == NULL {
+        fail value_error("bound hole requires a typed support frame and selected point coordinates")
+    }
+    let _ = m.ext_frame(frame)?
+    let space = [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z]
+    if !m.finite_fields(offset, [kit.schema.N_X, kit.schema.N_Y])? || !m.finite_fields(point, space)? {
+        fail value_error("bound hole point or support coordinates are nonfinite")
+    }
+    let u = m.real(m.get(offset, kit.schema.N_X)?)?
+    let v = m.real(m.get(offset, kit.schema.N_Y)?)?
+    let o = m.ext_vector(m.get(frame, kit.schema.N_ORIGIN)?)?
+    let a = m.ext_vector(m.get(frame, kit.schema.N_X_AXIS)?)?
+    let b = m.ext_vector(m.get(frame, kit.schema.N_Y_AXIS)?)?
+    let n = m.ext_vector(m.get(frame, kit.schema.N_Z_AXIS)?)?
+    for i in 0..3u64 {
+        let wanted = o[i] + a[i] * u + b[i] * v
+        if !close(m.real(m.get(point, space[i])?)?, wanted, 1e-8) { fail value_error("bound hole point does not lie at its selected support frame coordinates") }
+    }
+    let direction = m.get(d, kit.schema.NP_DIRECTION)?
+    let opposed = m.finite_fields(direction, space)?
+    if opposed { for i in 0..3u64 { if !close(m.real(m.get(direction, space[i])?)?, -n[i], 1e-12) { opposed = false } } }
+    if !opposed { fail value_error("bound hole physical drilling does not oppose its selected support normal") }
+}
+
+/// Python's `isclose` with an absolute tolerance only.
+fn close(a: f64, b: f64, tolerance: f64) -> bool { a == b || (std.f64.is_finite(a) && std.f64.is_finite(b) && (a - b).abs() <= tolerance) }
+
+struct RimPick { body: u32, feature: u32 }
+
+fn Model.fillet_pick(m: Model, s: Scope, step: u32, d: u32) -> RimPick fails { kit.doc.Stop } {
+    let edge = m.get(d, kit.schema.NP_EDGE_SELECTION_ID)?
+    let found: Option<u32> = s.ids.of(G_SELECTIONS).find(m, edge)?
+    let resolved = m.field_equals(step, kit.schema.N_SELECTION_IDS, [edge])? && found.is_some()
+    let selected = found ?? 0
+    if resolved { resolved = m.length(m.get(selected, kit.schema.N_PATH)?)? == 2 }
+    if !resolved { fail value_error("radius fillet requires exactly one resolved upper rim selection") }
+    let path = m.each(m.get(selected, kit.schema.N_PATH)?, false)?
+    let body = m.get(path[0], kit.schema.N_ENTITY_ID)?
+    let feature = m.get(path[1], kit.schema.N_ENTITY_ID)?
+    let good = m.field_is(path[0], kit.schema.N_ENTITY_KIND, "body")? && m.strips(body)? && !m.truth(m.get(path[0], kit.schema.N_SUBELEMENT)?)
+        && m.field_is(path[1], kit.schema.N_ENTITY_KIND, "feature")? && m.strips(feature)? && m.field_is(path[1], kit.schema.N_SUBELEMENT, "upper_rim")?
+    if !good { fail value_error("radius fillet requires a body and predecessor upper rim path") }
+    if !m.field_equals(step, kit.schema.N_INPUT_FEATURE_IDS, [feature])? || m.same(feature, m.get(step, kit.schema.N_ID)?) {
+        fail value_error("radius fillet requires exactly one prior selected feature dependency")
+    }
+    let query = m.get(selected, kit.schema.N_QUERY)?
+    let exact = m.cell(query).tag == .Map && m.cell(query).size == 4
+    if exact {
+        exact = m.query_is(selected, "entity_kind", "edge")? && m.query_is(selected, "curve_kind", "circle")?
+            && m.query_is(selected, "position", "upper_rim")? && m.same(m.query(selected, "source_feature_id")?, feature)
+    }
+    if !exact { fail value_error("radius fillet requires the selected predecessor circular upper rim query") }
+    RimPick { body, feature }
+}
+
+/// Python's truth of `value.strip()`, which only text has.
+fn Model.strips(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    if !m.is_text(node) { fail crash("an id that is no text") }
+    has_ink(m.text(node))
+}
+
+fn Model.fillet_radius(m: Model, s: Scope, step: u32, d: u32) -> f64 fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "fillet")? { fail value_error("radius fillet requires a fillet feature") }
+    let _ = m.fillet_pick(s, step, d)?
+    let values: Vec<f64> = []
+    for item in [(kit.schema.NP_RADIUS_PARAMETER_ID, "length", "mm"), (kit.schema.NP_WEIGHT_PARAMETER_ID, "number", "")] {
+        let id = m.get(d, item.0)?
+        let found: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+        let p = found ?? 0
+        if found.is_none() || !m.same(m.get(p, kit.schema.N_OWNER_ID)?, m.get(step, kit.schema.N_ID)?) || !m.field_has(step, kit.schema.N_PARAMETER_IDS, id)? {
+            fail value_error("radius fillet has an unlinked or unowned control ${m.shown(id)?}")
+        }
+        let v = m.get(p, kit.schema.N_VALUE)?
+        let number = m.get(v, kit.schema.N_VALUE)?
+        if !m.field_is(v, kit.schema.N_KIND, item.1)? || !m.field_is(v, kit.schema.N_UNIT, item.2)? || !m.is_positive(number)? {
+            fail value_error("radius fillet controls require finite positive mm and unitless values")
+        }
+        values.push(m.real(number)?)
+    }
+    if values[1] != 1.0 || !m.truth(m.get(d, kit.schema.NP_TANGENT_CHAIN)?) || !m.truth(m.get(d, kit.schema.NP_ROLLING_BALL_CORNERS)?) {
+        fail value_error("radius fillet requires unit tangency and rolling ball chain mode")
+    }
+    values[0]
+}
+
+/// The first item with an id in a document's list.
+fn Model.first_with_id(m: Model, document: u32, name: u16, id: u32) -> Option<u32> fails { kit.doc.Stop } {
+    for item in m.items(document, name)? { if m.same(m.get(item, kit.schema.N_ID)?, id) { return .Some(item) } }
+    .None
+}
+
+fn Model.is_vector(m: Model, node: u32, want: [f64; 3]) -> bool {
+    if !m.is_record(node, kit.schema.T_VECTOR3) { return false }
+    let links = m.links_of(node)
+    for i in 0..3u64 { if !m.equals_number(links[i], want[i]) { return false } }
+    true
+}
+
+fn Model.equals_number(m: Model, node: u32, want: f64) -> bool {
+    let x: Option<f64> = m.number(node)
+    if x is .Some(v) { v == want } else { false }
+}
+
+fn Model.fillet_history(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    let pick = m.fillet_pick(s, step, d)?
+    let found: Option<u32> = s.ids.of(G_FEATURES).find(m, pick.feature)?
+    let body: Option<u32> = m.first_with_id(s.document, kit.schema.N_BODIES, pick.body)?
+    let source = found ?? 0
+    let good = found.is_some()
+    if good { good = !m.not_before(source, step)? && !m.truth(m.get(source, kit.schema.N_SUPPRESSED)?) && m.is_record(m.get(source, kit.schema.N_DEFINITION)?, kit.schema.T_DISTANCE_EXTRUDE) }
+    if !good { fail value_error("radius fillet requires an existing prior distance extrusion") }
+    let owns = body.is_some() && m.field_equals(source, kit.schema.NP_OUTPUT_BODY_IDS, [pick.body])? && m.field_equals(step, kit.schema.NP_OUTPUT_BODY_IDS, [pick.body])?
+    if owns { owns = m.same(m.get(body ?? 0, kit.schema.N_FINAL_FEATURE_ID)?, m.get(step, kit.schema.N_ID)?) }
+    if !owns { fail value_error("radius fillet and predecessor must own the same final output body") }
+    let e = m.get(source, kit.schema.N_DEFINITION)?
+    if !m.is_vector(m.get(e, kit.schema.NP_DIRECTION)?, [0.0, 0.0, 1.0]) || !m.field_is(e, kit.schema.NP_SIDE_MODE, "one_sided")? || !m.field_null(e, kit.schema.NP_START_OFFSET_ID)? {
+        fail value_error("radius fillet requires a positive canonical blind extrusion")
+    }
+    let depth = m.distance_values(s, source, e)?
+    if depth.low != 0.0 || depth.high <= 0.0 || depth.tapered { fail value_error("radius fillet requires an untapered profile plane start") }
+    let rim = m.rim_radius(s, source)?
+    let radius = m.fillet_radius(s, step, d)?
+    if radius >= std.f64.min(rim, depth.high) { fail value_error("radius fillet radius must fit its actual predecessor profile and depth") }
+}
+
+fn Model.rim_radius(m: Model, s: Scope, source: u32) -> f64 fails { kit.doc.Stop } {
+    let found: Option<u32> = m.first_with_id(s.document, kit.schema.N_SKETCHES, m.get(source, kit.schema.N_SKETCH_ID)?)?
+    let sketch = found ?? 0
+    let inputs = m.get(source, kit.schema.N_INPUT_FEATURE_IDS)?
+    if found.is_none() || m.truth(m.get(sketch, kit.schema.N_SUPPRESSED)?) || m.length(inputs)? != 1 { fail value_error("radius fillet requires its predecessor circular sketch") }
+    let sketch_id = m.get(sketch, kit.schema.N_ID)?
+    let prior: Option<u32> = s.ids.of(G_FEATURES).find(m, m.each(inputs, false)?[0])?
+    let good = prior.is_some()
+    let p = prior ?? 0
+    if good {
+        good = m.field_is(p, kit.schema.N_KIND, "reference")? && m.same(m.get(p, kit.schema.N_SKETCH_ID)?, sketch_id) && !m.not_before(p, source)?
+            && !m.truth(m.get(p, kit.schema.N_SUPPRESSED)?) && m.field_null(p, kit.schema.N_DEFINITION)?
+    }
+    if !good { fail value_error("radius fillet predecessor must depend on its actual prior sketch feature") }
+    let plane: Option<u32> = m.first_with_id(s.document, kit.schema.N_SUPPORT_PLANES, m.get(sketch, kit.schema.N_SUPPORT_PLANE_ID)?)?
+    let flat = plane.is_some()
+    if plane is .Some(node) {
+        let frame = m.get(node, kit.schema.N_TRANSFORM)?
+        flat = m.is_record(frame, kit.schema.T_TRANSFORM) && m.field_null(node, kit.schema.N_SUPPORT_SELECTION_ID)? && m.field_null(node, kit.schema.N_OFFSET_PARAMETER_ID)?
+        if flat {
+            flat = m.is_vector(m.get(frame, kit.schema.N_ORIGIN)?, [0.0, 0.0, 0.0]) && m.is_vector(m.get(frame, kit.schema.N_X_AXIS)?, [1.0, 0.0, 0.0])
+                && m.is_vector(m.get(frame, kit.schema.N_Y_AXIS)?, [0.0, 1.0, 0.0]) && m.is_vector(m.get(frame, kit.schema.N_Z_AXIS)?, [0.0, 0.0, 1.0])
+        }
+    }
+    if !flat { fail value_error("radius fillet requires its canonical xy sketch frame") }
+    let circles: u64 = 0
+    let others = false
+    let circle = NULL
+    for entity in m.each(m.get(sketch, kit.schema.N_ENTITIES)?, false)? {
+        let shape = m.get(entity, kit.schema.N_GEOMETRY)?
+        if m.is_record(shape, kit.schema.T_CIRCLE_GEOMETRY) {
+            circles += 1
+            circle = entity
+        }
+        else if !m.is_record(shape, kit.schema.T_POINT_GEOMETRY) { others = true }
+    }
+    if circles != 1 || others { fail value_error("radius fillet requires one circular predecessor profile") }
+    let shape = m.get(circle, kit.schema.N_GEOMETRY)?
+    let center = m.get(shape, kit.schema.N_CENTER)?
+    let radius = m.get(shape, kit.schema.N_RADIUS)?
+    let loops = m.get(sketch, kit.schema.N_CLOSED_PROFILE_ENTITY_IDS)?
+    let closed = m.cell(loops).tag == .Tuple && m.cell(loops).size == 1
+    if closed {
+        let first = m.links_of(loops)[0]
+        closed = m.cell(first).tag == .Tuple && m.cell(first).size == 1 && m.same(m.links_of(first)[0], m.get(circle, kit.schema.N_ID)?)
+    }
+    let whole = m.field_is(circle, kit.schema.N_KIND, "circle")? && !m.truth(m.get(circle, kit.schema.N_CONSTRUCTION)?) && closed
+        && m.equals_number(m.get(center, kit.schema.N_X)?, 0.0) && m.equals_number(m.get(center, kit.schema.N_Y)?, 0.0) && m.is_positive(radius)?
+    if !whole { fail value_error("radius fillet requires one positive origin centered closed circle") }
+    m.real(radius)?
+}
+
+fn Model.face_offset_values(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    if !s.ids.of(G_BODIES).has(m, m.get(d, kit.schema.NP_TARGET_BODY_ID)?)? {
+        errors.add("face offset ${m.id_text(step)?} references a missing target body")
+        return
+    }
+    m.face_offset_value(s, step, d) catch { e => note(mut errors, "face offset ${m.id_text(step)?} is invalid: ", move e, false)? }
+}
+
+fn Model.face_offset_value(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "offset")? || !m.field_null(step, kit.schema.N_OPERATION)? {
+        fail value_error("face offset requires an offset feature without boolean operation")
+    }
+    let target = m.get(d, kit.schema.NP_TARGET_BODY_ID)?
+    if !m.field_null(step, kit.schema.N_SKETCH_ID)? || !m.field_equals(step, kit.schema.NP_OUTPUT_BODY_IDS, [target])? {
+        fail value_error("face offset must modify its declared target body")
+    }
+    let face = m.get(d, kit.schema.NP_FACE_SELECTION_ID)?
+    let found: Option<u32> = s.ids.of(G_SELECTIONS).find(m, face)?
+    let good = m.field_equals(step, kit.schema.N_SELECTION_IDS, [face])? && found.is_some()
+    if good { good = m.length(m.get(found ?? 0, kit.schema.N_PATH)?)? == 2 }
+    if good {
+        let path = m.each(m.get(found ?? 0, kit.schema.N_PATH)?, false)?
+        good = m.is_record(path[0], kit.schema.T_SELECTION_PATH_ELEMENT)
+        if good {
+            good = m.field_is(path[0], kit.schema.N_ENTITY_KIND, "body")? && m.same(m.get(path[0], kit.schema.N_ENTITY_ID)?, target)
+                && m.field_is(path[0], kit.schema.N_SUBELEMENT, "")? && m.field_is(path[1], kit.schema.N_ENTITY_KIND, "face")?
+                && m.truth(m.get(path[1], kit.schema.N_ENTITY_ID)?) && !m.truth(m.get(path[1], kit.schema.N_SUBELEMENT)?)
+        }
+    }
+    if !good { fail value_error("face offset requires one explicit face selection on its target body") }
+    let _ = m.control(s, step, m.get(d, kit.schema.NP_DISTANCE_PARAM_ID)?, false)?
+}
+
+fn Model.face_offset_history(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    if m.producers(s, step, m.get(d, kit.schema.NP_TARGET_BODY_ID)?)? != 1 {
+        errors.add("face offset ${m.id_text(step)?} has no unique prior producer for its target body")
+    }
+}
+
+/// Adds the ids in one field of every item whose id is known.
+fn Model.owned_ids(m: Model, items: [u32], known: Index, field: u16, list: bool) -> Index fails { kit.doc.Stop } {
+    let found = Index.new()
+    for item in items {
+        if !known.has(m, m.get(item, kit.schema.N_ID)?)? { continue }
+        let value = m.get(item, field)?
+        if list { for id in m.each(value, false)? { let _ = found.add(m, id, item)? } } else { let _ = found.add(m, value, item)? }
+    }
+    move found
+}
+
+fn Model.face_offset_topology(m: Model, s: Scope, step: u32, d: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    let brep = m.get(s.document, kit.schema.N_BREP)?
+    let selected: Option<u32> = m.first_with_id(s.document, kit.schema.N_SELECTIONS, m.get(d, kit.schema.NP_FACE_SELECTION_ID)?)?
+    let metadata = m.get(s.document, kit.schema.N_METADATA)?
+    if brep == NULL && (m.entry(metadata, "kit.omitted_brep") ?? NULL) == TRUE { return }
+    let good = m.is_record(brep, kit.schema.T_BREP_MODEL) && selected.is_some()
+    if good { good = m.length(m.get(selected ?? 0, kit.schema.N_PATH)?)? == 2 }
+    if !good {
+        errors.add("face offset ${m.id_text(step)?} requires resolved face topology")
+        return
+    }
+    let target = m.get(d, kit.schema.NP_TARGET_BODY_ID)?
+    let regions = Index.new()
+    for body in m.items(brep, kit.schema.N_BODIES)? {
+        if !m.same(m.get(body, kit.schema.N_DESIGN_BODY_ID)?, target) { continue }
+        for id in m.each(m.get(body, kit.schema.N_REGION_IDS)?, false)? { let _ = regions.add(m, id, body)? }
+    }
+    let shell_uses = m.owned_ids(m.items(brep, kit.schema.N_REGIONS)?, regions, kit.schema.N_SHELL_USE_IDS, true)?
+    let shells = m.owned_ids(m.items(brep, kit.schema.N_SHELL_USES)?, shell_uses, kit.schema.N_SHELL_ID, false)?
+    let face_uses = m.owned_ids(m.items(brep, kit.schema.N_SHELLS)?, shells, kit.schema.N_FACE_USE_IDS, true)?
+    let faces = m.owned_ids(m.items(brep, kit.schema.N_FACE_USES)?, face_uses, kit.schema.N_FACE_ID, false)?
+    let face = m.get(m.each(m.get(selected ?? 0, kit.schema.N_PATH)?, false)?[1], kit.schema.N_ENTITY_ID)?
+    let known: Option<u32> = m.first_with_id(brep, kit.schema.N_FACES, face)?
+    if !faces.has(m, face)? || known.is_none() { errors.add("face offset ${m.id_text(step)?} selects a missing face or another body") }
+}

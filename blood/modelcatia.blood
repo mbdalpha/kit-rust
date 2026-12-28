@@ -1,0 +1,417 @@
+namespace kit.model
+
+const MANIFEST: str = "KitInterchange"
+const MAGIC: [u8; 8] = [75, 73, 84, 67, 70, 86, 50, 1]
+const HEADER: u64 = 48
+const MAX_MANIFEST: u64 = 536870912
+const MAX_DEPTH: u64 = 256
+const NATIVE_ID: str = "catia:native-document"
+const BINDING_ID: str = "catia:native-document-binding"
+const SAVED_ID: str = "catia:preserved-native-document:"
+const SAVED_BINDING_ID: str = "catia:preserved-native-document-binding:"
+const WRAPPER_KEYS: str = "kit.wrapper_metadata_keys"
+const WRAPPERS: [str; 14] = [
+    "catia.container_classes", "catia.container_compatibility", "catia.document_type", "catia.embedded_source_application_version",
+    "catia.embedded_source_attributes", "catia.embedded_source_container_version", "catia.embedded_source_format_id",
+    "catia.embedded_source_path", "catia.embedded_source_sha256", "catia.nested_directory_count", "catia.outer_directory_length",
+    "catia.outer_directory_offset", "catia.outer_streams", "catia.roundtrip_sha256",
+]
+
+fn manifest_count(a: kit.cfv.Archive) -> u64 {
+    let count: u64 = 0
+    for s in a.outer.streams { if s.name == MANIFEST { count += 1 } }
+    for n in a.nested { for s in n.streams { if s.name == MANIFEST { count += 1 } } }
+    count
+}
+
+/// Whether a CATIA file carries a Kit document.
+pub fn has_manifest(a: kit.cfv.Archive) -> bool { manifest_count(a) > 0 }
+
+/// Python reports these with its `CatiaAdapterA`, which ends `kit` with a traceback.
+fn catia_error(message: str) -> kit.doc.Stop { failed("CatiaAdapterA", message) }
+
+fn bad_manifest(message: str) -> kit.doc.Stop { catia_error("invalid Kit document in V5_CFV2: ${message}") }
+
+/// The JSON text inside a manifest stream.
+fn unpack(d: [u8]) -> Vec<u8> fails { kit.doc.Stop } {
+    if d.len() < HEADER || !std.bytes.starts_with(d, MAGIC) { fail bad_manifest("invalid CATIA Kit manifest header") }
+    let size = std.bytes.load_u64_be(d, 8)
+    if size > MAX_MANIFEST { fail bad_manifest("CATIA Kit manifest exceeds the size limit") }
+    let packed = d[HEADER..d.len()]
+    if packed.len() < 6 || packed[0] & 15 != 8 || packed[0] >> 4 > 7 || packed[1] & 32 != 0
+        || (packed[0].to_u64() * 256 + packed[1].to_u64()) % 31 != 0 { fail bad_manifest("damaged compressed data") }
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    let body = packed[2..packed.len()]
+    let done = std.compress.deflate.inflate_consumed(body, options, std.compress.deflate.WINDOW) catch { _ => fail bad_manifest("damaged compressed data") }
+    if done.consumed + 4 != body.len() || std.bytes.load_u32_be(body, done.consumed) != std.compress.deflate.adler32(done.bytes) {
+        fail bad_manifest("damaged compressed data")
+    }
+    let digest = std.crypto.sha256(done.bytes)
+    if done.bytes.len() != size || d[16..HEADER] != digest[0..32] { fail bad_manifest("CATIA Kit manifest checksum mismatch") }
+    let std.compress.deflate.Inflated { bytes, .. } = move done
+    std.bytes.validate_utf8(bytes) catch { _ => fail bad_manifest("text that is not UTF-8") }
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for b in bytes {
+        if quoted {
+            if escaped { escaped = false } else if b == 92 { escaped = true } else if b == 34 { quoted = false }
+        }
+        else if b == 34 { quoted = true }
+        else if b == 91 || b == 123 {
+            depth += 1
+            if depth > MAX_DEPTH { fail bad_manifest("JSON nesting exceeds the depth limit") }
+        }
+        else if (b == 93 || b == 125) && depth > 0 { depth -= 1 }
+    }
+    move bytes
+}
+
+fn manifest_model(a: kit.cfv.Archive) -> Model fails { kit.doc.Stop } {
+    if manifest_count(a) != 1 { fail kit.cfv.refused("multiple CATIA Kit manifests") }
+    let text: Vec<u8> = []
+    for s in a.outer.streams { if s.name == MANIFEST { text = unpack(a.bytes(s))? } }
+    for n in a.nested { for s in n.streams { if s.name == MANIFEST { text = unpack(a.bytes(s))? } } }
+    let m = load(move text)?
+    if !m.is_record(m.root, kit.schema.T_CAD_DOCUMENT) { fail type_error("JSON does not describe a CadDocument") }
+    m.check_offset_read()?
+    m.assert_valid(m.root)?
+    move m
+}
+
+/// Loads the Kit document of a CATIA file. Without an explicit format, Python treats a bad one as an unknown file.
+fn open_manifest(a: kit.cfv.Archive, explicit: bool) -> Model fails { kit.doc.Stop } {
+    manifest_model(a) catch { stop => match move stop {
+        .Unported { why } => fail kit.doc.Stop.Unported { why },
+        .Refused { message } => fail if explicit { kit.cfv.refused(message) } else { kit.readers.no_reader() },
+        .Failed { message, .. } => fail if explicit { crash(message) } else { kit.readers.no_reader() },
+    } }
+}
+
+fn begins(text: [u8], lead: str) -> bool { std.bytes.starts_with(text, raw(lead)) }
+
+fn Model.is_native_file(m: Model, payload: u32) -> bool fails { kit.doc.Stop } {
+    m.field_is(payload, kit.schema.N_KIND, "native_document")? && m.field_is(payload, kit.schema.N_ROLE, "document")?
+        && m.field_is(payload, kit.schema.N_FORMAT_ID, "catia.v5.cfv2")?
+}
+
+fn Model.is_native_binding(m: Model, payload: u32) -> bool fails { kit.doc.Stop } {
+    m.field_is(payload, kit.schema.N_FORMAT_ID, "catia.v5.sha256")? && m.field_is(payload, kit.schema.N_KIND, "native_document_binding")?
+        && m.field_is(payload, kit.schema.N_SCHEMA, "sha256")?
+        && (m.field_is(payload, kit.schema.N_ROLE, "document")? || m.field_is(payload, kit.schema.N_ROLE, "verification")?)
+}
+
+/// The file itself, as an earlier read put it into its document.
+fn Model.is_native_document(m: Model, payload: u32) -> bool fails { kit.doc.Stop } {
+    m.field_is(payload, kit.schema.N_ID, NATIVE_ID)? && m.is_native_file(payload)?
+}
+
+fn Model.is_envelope(m: Model, payload: u32) -> bool fails { kit.doc.Stop } {
+    m.is_native_document(payload)? || (m.field_is(payload, kit.schema.N_ID, BINDING_ID)? && m.is_native_binding(payload)?)
+}
+
+/// The bytes that a `Bytes` cell stands for.
+pub fn Model.decoded(m: Model, node: u32) -> Vec<u8> fails { kit.doc.Stop } {
+    std.enc.base64_decode_vec(m.text(node), .Standard) catch { _ => fail crash("bytes that are not base64") }
+}
+
+fn Model.add_bytes(mut m: Model, data: [u8]) -> u32 {
+    let text = std.bytes.Bytes.with_capacity(data.len() / 3 * 4 + 4)
+    kit.doc.push_base64(mut text, data)
+    let node = m.add_text(text)
+    let c = m.cell(node)
+    m.cells[node.to_u64()] = Cell { tag: .Bytes, size: c.size, at: c.at }
+    node
+}
+
+fn Model.add_word(mut m: Model, text: str) -> u32 { m.add_text(raw(text)) }
+
+fn Model.add_size(mut m: Model, value: u64) -> u32 { m.add_int(value.to_i64()) }
+
+/// Whether the file is an older CATIA file with only the Kit document added to it.
+fn Model.keeps_native_base(m: Model, a: kit.cfv.Archive) -> bool fails { kit.doc.Stop } {
+    let own: Option<u64> = .None
+    for i in 0..a.outer.streams.len() { if a.outer.streams[i].name == MANIFEST { own = .Some(i) } }
+    let matches: u64 = 0
+    if own is .Some(stream) {
+        let payloads = m.items(m.root, kit.schema.N_BREP_PAYLOADS)?
+        for payload in payloads {
+            let id = m.text(m.get(payload, kit.schema.N_ID)?)
+            let blob = m.get(payload, kit.schema.N_DATA)?
+            if !begins(id, SAVED_ID) || !m.is_native_file(payload)? || blob == NULL { continue }
+            let data = m.decoded(blob)?
+            let digest = std.crypto.sha256(data)
+            if !m.field_is(payload, kit.schema.N_SHA256, std.enc.hex_str(digest))? { continue }
+            let token = id[raw(SAVED_ID).len()..id.len()]
+            let sealed = std.enc.hex_str(std.crypto.sha256(digest))
+            let bindings: u64 = 0
+            for other in payloads {
+                let name = m.text(m.get(other, kit.schema.N_ID)?)
+                if !begins(name, SAVED_BINDING_ID) || name[raw(SAVED_BINDING_ID).len()..name.len()] != token { continue }
+                if !m.is_native_binding(other)? || !m.field_is(other, kit.schema.N_SHA256, sealed)? { continue }
+                let held = m.get(other, kit.schema.N_DATA)?
+                if held != NULL { if m.decoded(held)?[0..] != digest[0..] { continue } }
+                bindings += 1
+            }
+            if bindings != 1 { continue }
+            let older = kit.cfv.parse(move data) catch {
+                kit.doc.Stop.Refused { .. } => continue,
+                other => fail move other,
+            }
+            if has_manifest(older) { continue }
+            let schema = owned_text(m.text(m.get(payload, kit.schema.N_SCHEMA)?))?
+            let product = kit.doc.is_product_file(older, "candidate.${schema}")?
+            if schema == document_type(product) && is_overlay(a, older, stream) { matches += 1 }
+        }
+    }
+    matches == 1
+}
+
+fn owned_text(d: [u8]) -> str fails { kit.doc.Stop } { std.text.from_utf8_slice(d) catch { _ => fail crash("half of a surrogate pair") } }
+
+fn document_type(product: bool) -> str { if product { "CATProduct" } else { "CATPart" } }
+
+fn is_overlay(a: kit.cfv.Archive, older: kit.cfv.Archive, stream: u64) -> bool {
+    let own = a.outer.streams[stream]
+    let text = a.bytes(own)
+    let from = older.outer.offset
+    if a.outer.offset != from + text.len() { return false }
+    if a.data[16..from] != older.data[16..from] || a.data[from..a.outer.offset] != text { return false }
+    let base = older.data[from..from + older.outer.length]
+    let folder = a.data[a.outer.offset..a.outer.offset + a.outer.length]
+    if a.outer.length <= older.outer.length || own.descriptor < a.outer.offset { return false }
+    let size = a.outer.length - older.outer.length
+    let at = own.descriptor - a.outer.offset
+    if at + size > folder.len() { return false }
+    if folder[0..at] != base[0..at] || folder[at + size..folder.len()] != base[at..base.len()] { return false }
+    let i: u64 = 0
+    for s in a.outer.streams {
+        if s.name == MANIFEST { continue }
+        if i >= older.outer.streams.len() { return false }
+        let other = older.outer.streams[i]
+        if s.name != other.name || a.bytes(s) != older.bytes(other) { return false }
+        i += 1
+    }
+    i == older.outer.streams.len()
+}
+
+/// A copy of a map with some entries set.
+fn Model.with_entries(mut m: Model, map: u32, entries: [(str, u32)]) -> u32 fails { kit.doc.Stop } {
+    if m.cell(map).tag != .Map { fail crash("metadata that is no mapping") }
+    let links = m.links_of(map).to_vec()
+    for item in entries {
+        let found = false
+        for i in 0..links.len() / 2 {
+            if m.is_str(links[i * 2], item.0) {
+                links[i * 2 + 1] = item.1
+                found = true
+            }
+        }
+        if !found {
+            links.push(m.add_word(item.0))
+            links.push(item.1)
+        }
+    }
+    m.add_group(.Map, links)
+}
+
+/// The names in a document's list of wrapper keys.
+fn Model.wrapper_names(m: Model, metadata: u32) -> Vec<Vec<u8>> {
+    let names: Vec<Vec<u8>> = []
+    if m.entry(metadata, WRAPPER_KEYS) is .Some(node) {
+        match m.cell(node).tag {
+            .Tuple | .List | .Set | .FrozenSet => for item in m.links_of(node) { if m.is_text(item) { names.push(m.text(item).to_vec()) } },
+            _ => {}
+        }
+    }
+    move names
+}
+
+/// The hash of a document without its source, the bytes of its payloads and what only a wrapper added.
+fn Model.semantic_digest(mut m: Model, document: u32) -> str fails { kit.doc.Stop } {
+    let node = m.digest_view(document)?
+    let text = m.spaced_json(node)?
+    std.enc.hex_str(std.crypto.sha256(text))
+}
+
+fn Model.digest_view(mut m: Model, document: u32) -> u32 fails { kit.doc.Stop } {
+    let view = m.duplicate(document)
+    let payloads: Vec<u32> = []
+    let items = m.items(document, kit.schema.N_BREP_PAYLOADS)?.to_vec()
+    for payload in items {
+        if m.is_native_document(payload)? { continue }
+        let copied = m.duplicate(payload)
+        let blob = m.get(payload, kit.schema.N_DATA)?
+        if blob != NULL {
+            let sha256 = m.add_word(kit.doc.sha256_hex(m.decoded(blob)?))
+            m.set(copied, kit.schema.N_SHA256, sha256)?
+            m.set(copied, kit.schema.N_DATA, NULL)?
+        }
+        payloads.push(copied)
+    }
+    let kept = m.add_group(.Tuple, payloads)
+    m.set(view, kit.schema.N_BREP_PAYLOADS, kept)?
+    let source = m.add_record(kit.schema.T_CAD_SOURCE, [NO_TEXT, NO_TEXT, NO_TEXT, NO_TEXT, NO_TEXT, NO_ENTRIES])
+    m.set(view, kit.schema.N_SOURCE, source)?
+    let metadata = m.get(document, kit.schema.N_METADATA)?
+    let names = m.wrapper_names(metadata)
+    let links: Vec<u32> = []
+    let old = m.links_of(metadata).to_vec()
+    for i in 0..old.len() / 2 {
+        let key = m.text(old[i * 2])
+        let skip = m.is_str(old[i * 2], WRAPPER_KEYS)
+        for name in names { if name[0..] == key { skip = true } }
+        if !skip { push_links(mut links, [old[i * 2], old[i * 2 + 1]]) }
+    }
+    let semantic = m.add_group(.Map, links)
+    m.set(view, kit.schema.N_METADATA, semantic)?
+    let assembly = m.get(document, kit.schema.N_ASSEMBLY)?
+    if assembly != NULL {
+        let parts: Vec<u32> = []
+        let components = m.items(assembly, kit.schema.N_DOCUMENTS)?.to_vec()
+        for component in components {
+            let inner = m.digest_view(m.get(component, kit.schema.N_DOCUMENT)?)?
+            let copied = m.duplicate(component)
+            m.set(copied, kit.schema.N_DOCUMENT, inner)?
+            parts.push(copied)
+        }
+        let tuple = m.add_group(.Tuple, parts)
+        let whole = m.duplicate(assembly)
+        m.set(whole, kit.schema.N_DOCUMENTS, tuple)?
+        m.set(view, kit.schema.N_ASSEMBLY, whole)?
+    }
+    view
+}
+
+/// The payloads that hold this file, as `NativeDoc` and `NativeDocB` describe it.
+fn Model.file_payloads(mut m: Model, a: kit.cfv.Archive, product: bool, digest: [u8], sha256: u32) -> [u32; 2] {
+    let stream = m.add_word("V5_CFV2")
+    let adapter = m.add_word("catia.v5")
+    let size = m.add_size(a.data.len())
+    let zero = m.add_int(0)
+    let sure = m.add_real(1.0)
+    let kind = m.add_word(document_type(product))
+    let origins: [u32; 2] = [0, 0]
+    let labels = ["native-document-binding", "native-document"]
+    for i in 0..2u64 {
+        let label = m.add_word(labels[i])
+        let span = m.add_record(kit.schema.T_PROVENANCE_SPAN, [stream, zero, size, label])
+        let spans = m.add_group(.Tuple, [span])
+        origins[i] = m.add_record(kit.schema.T_PROVENANCE, [adapter, if i == 0 { sha256 } else { kind }, sure, spans, NO_ENTRIES])
+    }
+    let words: Vec<u32> = []
+    for word in [BINDING_ID, "catia.v5.sha256", "native_document_binding", "sha256", ".sha256", NATIVE_ID, "catia.v5.cfv2", "native_document"] { words.push(m.add_word(word)) }
+    let sealed = m.add_word(kit.doc.sha256_hex(digest))
+    let bytes = m.add_bytes(digest)
+    let checks = m.add_enum(kit.schema.E_PAYLOAD_ROLE, "verification")
+    let binding = m.add_record(kit.schema.T_BREP_PAYLOAD, [words[0], words[1], words[2], words[3], sealed, bytes, stream, origins[0], NO_ENTRIES, checks, words[4]])
+    let whole = m.add_bytes(a.data)
+    let places: Vec<u32> = []
+    for item in [("outer_directory_offset", a.outer.offset), ("outer_directory_length", a.outer.length)] {
+        places.push(m.add_word(item.0))
+        places.push(m.add_size(item.1))
+    }
+    let attributes = m.add_group(.Map, places)
+    let role = m.add_enum(kit.schema.E_PAYLOAD_ROLE, "document")
+    let extension = m.add_word(if product { ".catproduct" } else { ".catpart" })
+    let physical = m.add_record(kit.schema.T_BREP_PAYLOAD, [words[5], words[6], words[7], kind, sha256, whole, stream, origins[1], attributes, role, extension])
+    [binding, physical]
+}
+
+/// Whether Python would build a typed B-rep from a retained payload, which needs its own reader.
+fn Model.check_typed_brep(m: Model, payloads: [u32]) fails { kit.doc.Stop } {
+    let filled = false
+    for payload in payloads {
+        if !m.field_is(payload, kit.schema.N_ROLE, "brep")? { continue }
+        let format = kit.pytext.fold_ascii_key(owned_text(m.text(m.get(payload, kit.schema.N_FORMAT_ID)?))?).trim().clone()
+        match format {
+            "freecad.brep" | "opencascade" | "opencascade.brep" | "parasolid" | "parasolid.x_b" | "parasolid.x_t" => {}
+            _ => continue,
+        }
+        if m.get(payload, kit.schema.N_DATA)? != NULL { filled = true }
+    }
+    if filled { fail kit.cfv.unported("a CATIA file whose Kit document holds a neutral B-rep payload without a typed B-rep") }
+}
+
+/// Reads a CATIA file that carries a Kit document, as Python's `EmbeddedDoc` does.
+pub fn read_embedded(path: str, a: kit.cfv.Archive, options: kit.doc.ReadOptions, explicit: bool) -> Model fails { kit.doc.Stop } {
+    let m = open_manifest(a, explicit)?
+    let root = m.root
+    if options.configuration is .Some(name) {
+        m.select(name) catch { stop => match move stop {
+            .Failed { message, .. } => fail crash(message),
+            other => fail move other,
+        } }
+    }
+    let product = kit.doc.is_product_file(a, path)?
+    if product != (m.get(root, kit.schema.N_ASSEMBLY)? != NULL) { fail crash("a Kit document of the other document type") }
+    let replay = if m.keeps_native_base(a)? { "native-base-neutral-overlay" } else { "kit-neutral-only" }
+    let entries: Vec<(str, u32)> = [("catia.document_type", m.add_word(document_type(product)))]
+    entries.push(("catia.outer_directory_offset", m.add_size(a.outer.offset)))
+    entries.push(("catia.outer_directory_length", m.add_size(a.outer.length)))
+    let streams: Vec<u32> = []
+    for s in a.outer.streams {
+        let pair = [m.add_word(s.name), m.add_size(s.length)]
+        streams.push(m.add_group(.Tuple, pair))
+    }
+    entries.push(("catia.outer_streams", m.add_group(.Tuple, streams)))
+    entries.push(("catia.nested_directory_count", m.add_size(a.nested.len())))
+    let classes: Vec<u32> = []
+    for d in a.declarations()? {
+        let four = [m.add_size(d.ordinal), m.add_word(d.class_name), m.add_word(d.base_class), m.add_word(d.stream)]
+        classes.push(m.add_group(.Tuple, four))
+    }
+    entries.push(("catia.container_classes", m.add_group(.Tuple, classes)))
+    let source = m.get(root, kit.schema.N_SOURCE)?
+    let format = m.get(source, kit.schema.N_FORMAT_ID)?
+    let origin = m.get(source, kit.schema.N_SHA256)?
+    entries.push(("catia.embedded_source_format_id", format))
+    entries.push(("catia.embedded_source_path", m.get(source, kit.schema.N_PATH)?))
+    entries.push(("catia.embedded_source_sha256", origin))
+    entries.push(("catia.embedded_source_container_version", m.get(source, kit.schema.N_CONTAINER_VERSION)?))
+    entries.push(("catia.embedded_source_application_version", m.get(source, kit.schema.N_APPLICATION_VERSION)?))
+    entries.push(("catia.embedded_source_attributes", m.get(source, kit.schema.N_ATTRIBUTES)?))
+    entries.push(("catia.container_compatibility", m.add_word(replay)))
+    let payloads: Vec<u32> = []
+    let old = m.items(root, kit.schema.N_BREP_PAYLOADS)?.to_vec()
+    for payload in old { if !m.is_envelope(payload)? { payloads.push(payload) } }
+    let retained = m.add_group(.Tuple, payloads)
+    m.set(root, kit.schema.N_BREP_PAYLOADS, retained)?
+    m.retain_capabilities(root)?
+    if m.get(root, kit.schema.N_BREP)? == NULL { m.check_typed_brep(payloads)? }
+    let digest = std.crypto.sha256(a.data)
+    let sha256 = m.add_word(std.enc.hex_str(digest))
+    push_links(mut payloads, m.file_payloads(a, product, digest, sha256))
+    let all = m.add_group(.Tuple, payloads)
+    m.set(root, kit.schema.N_BREP_PAYLOADS, all)?
+    let release = kit.cfv.release(a.data)
+    let marks = m.with_entries(NO_ENTRIES, [("embedded_source_format_id", format), ("embedded_source_sha256", origin)])?
+    let fields = [m.add_word("catia.v5"), m.add_word(path), sha256, m.add_word("V5_CFV2"), m.add_word(if release == "" { "CATIA V5" } else { release }), marks]
+    let own = m.add_record(kit.schema.T_CAD_SOURCE, fields)
+    m.set(root, kit.schema.N_SOURCE, own)?
+    let names = m.wrapper_names(m.get(root, kit.schema.N_METADATA)?)
+    for key in WRAPPERS { names.push(raw(key).to_vec()) }
+    names.sort_by(|x, y| std.bytes.cmp(x, y))
+    let listed: Vec<u32> = []
+    for i in 0..names.len() { if i == 0 || names[i][0..] != names[i - 1][0..] { listed.push(m.add_text(names[i])) } }
+    entries.push((WRAPPER_KEYS, m.add_group(.Tuple, listed)))
+    let metadata = m.with_entries(m.get(root, kit.schema.N_METADATA)?, entries)?
+    m.set(root, kit.schema.N_METADATA, metadata)?
+    let sum = m.add_word(m.semantic_digest(root)?)
+    let sealed = m.with_entries(metadata, [("catia.roundtrip_sha256", sum)])?
+    m.set(root, kit.schema.N_METADATA, sealed)?
+    if !options.partial { m.assert_valid(root)? }
+    move m
+}
+
+/// Whether the name of the manifest stream occurs in a file, in either of the encodings that stream names use.
+pub fn may_embed(data: [u8]) -> bool {
+    let wide: Vec<u8> = []
+    for b in raw(MANIFEST) {
+        wide.push(b)
+        wide.push(0)
+    }
+    // The last zero is left out so that either byte order matches.
+    let _ = wide.try_pop()
+    std.bytes.find(data, 0, data.len(), raw(MANIFEST)) < data.len() || std.bytes.find(data, 0, data.len(), wide) < data.len()
+}
