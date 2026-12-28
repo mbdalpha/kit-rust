@@ -1,0 +1,32 @@
+namespace kit.solidworks
+
+/// Matches Python repr() for any text.
+pub fn repr(text: str) -> str {
+    let quote: u8 = if text.contains("'") && !text.contains("\"") { 34 } else { 39 }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(quote)
+    for c in text.chars() {
+        if c == quote.to_u32() || c == 92 {
+            out.push_byte(92)
+            out.push_byte(c.to_u8())
+        }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if kit.unicode.is_printable(c) { let _ = out.push_scalar(c) }
+        else if c < 256 {
+            out.push_str("\\x")
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+        else if c < 65536 {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        }
+        else {
+            out.push_str("\\U")
+            out.push_hex(c.to_u64(), 8, .Lower)
+        }
+    }
+    out.push_byte(quote)
+    out.to_str() ?? ""
+}

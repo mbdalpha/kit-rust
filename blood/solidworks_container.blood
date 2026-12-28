@@ -1,0 +1,197 @@
+namespace kit.solidworks
+
+const LOCAL_MARK: [u8; 6] = [20, 0, 6, 0, 8, 0]
+const LOCAL_MARK_SIZE: u64 = 10
+const MAX_NAME: u64 = 16384
+const MAX_DECODED: u64 = 2147483648
+const MAX_STREAMS: u64 = 100000
+/// Below this size, starting threads costs more than it saves.
+const PARALLEL_BYTES: u64 = 262144
+
+/// One stream of the container, inflated and checked.
+pub struct Stream {
+    name: str
+    data: Vec<u8>
+    /// Where the local record starts in the file, and where its compressed bytes start.
+    offset: u64
+    payload_at: u64
+    packed: u64
+    size: u64
+    crc: u32
+}
+
+pub struct Archive {
+    file_id: u64
+    version: u64
+    /// Distinct names, in file order.
+    streams: Vec<Stream>
+}
+
+/// A local record whose header is plausible but whose bytes are not inflated yet.
+struct Header { name: str, offset: u64, payload_at: u64, packed: u64, size: u64, crc: u32, is_done: bool }
+
+enum Scan { Skip, Stop { message: str }, Found { header: Header, is_cache: bool } }
+
+enum Inflated { Good { data: Vec<u8> }, Broken, Mismatch }
+
+pub fn failed(message: str) -> kit.doc.Stop {
+    kit.doc.Stop.Failed { kind: "SldprtFormat", message: message.clone() }
+}
+
+fn rotate_name(raw: [u8], version: u8) -> Option<str> {
+    let shift = version & 7
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw {
+        let wide = b.to_u32()
+        let turned = ((wide << shift.to_u32()) | (wide >> (8 - shift.to_u32()))) & 255
+        out.push(turned.to_u8())
+    }
+    for b in out { if b < 32 { return .None } }
+    if out.is_empty() { return .None }
+    let name = std.bytes.to_str(out) catch { _ => return .None }
+    .Some(move name)
+}
+
+fn read_header(d: [u8], offset: u64, budget: u64) -> Scan {
+    let at = offset + LOCAL_MARK_SIZE
+    if at + 16 > d.len() { return .Skip }
+    let crc = std.bytes.load_u32_le(d, at)
+    let packed = std.bytes.load_u32_le(d, at + 4).to_u64()
+    let size = std.bytes.load_u32_le(d, at + 8).to_u64()
+    let name_size = std.bytes.load_u32_le(d, at + 12).to_u64()
+    if name_size == 0 || name_size > MAX_NAME { return .Skip }
+    let payload_at = at + 16 + name_size
+    if payload_at > d.len() { return .Skip }
+    let found = rotate_name(d[at + 16..payload_at], d[7])
+    if found is .Some(name) {
+        // A directory entry repeats the size twice, in place of a checksum and a packed size.
+        let is_cache = size > 0 && crc.to_u64() == (size * 2 & 4294967295) && packed == size / 2
+        if size > budget {
+            if is_cache { return .Skip }
+            return .Stop { message: "SLDPRT decoded size limit exceeded by ${kit.solidworks.repr(name)}" }
+        }
+        if payload_at + packed > d.len() {
+            if is_cache { return .Skip }
+            return .Stop { message: "truncated SLDPRT stream ${kit.solidworks.repr(name)}" }
+        }
+        return .Found { header: Header { name: name.clone(), offset, payload_at, packed, size, crc, is_done: false }, is_cache }
+    }
+    .Skip
+}
+
+fn inflate(d: [u8], h: Header) -> Inflated {
+    let options = std.compress.deflate.Options { max_out: h.size, max_blocks: std.u64.MAX, size_hint: h.size }
+    let packed: [u8] = d[h.payload_at..h.payload_at + h.packed]
+    let done = std.compress.deflate.inflate_consumed(packed, options, std.compress.deflate.WINDOW) catch { _ => return .Broken }
+    if done.consumed != h.packed || done.bytes.len() != h.size { return .Broken }
+    if std.hash.crc32(done.bytes) != h.crc { return .Mismatch }
+    let std.compress.deflate.Inflated { bytes, .. } = move done
+    .Good { data: move bytes }
+}
+
+/// The scan already inflated the records marked done.
+fn inflate_later(d: [u8], h: Header) -> Inflated {
+    if h.is_done { return .Broken }
+    inflate(d, h)
+}
+
+/// Parses the container. Every stream is inflated, because Python rejects a file for any damaged one.
+pub fn parse(d: [u8]) -> Archive needs { std.tasks.Tasks } fails { kit.doc.Stop } {
+    if d.len() < 8 { fail failed("file is too short to contain an SLDPRT header") }
+    let version = std.bytes.load_u32_be(d, 4).to_u64()
+    if version != 3 && version != 4 { fail failed("unsupported SLDPRT container version ${version}") }
+    let headers: Vec<Header> = []
+    let early: Vec<Inflated> = []
+    let stop: Option<str> = .None
+    let cursor: u64 = 0
+    let decoded: u64 = 0
+    let packed: u64 = 0
+    while true {
+        let offset = std.bytes.find(d, cursor, d.len(), LOCAL_MARK)
+        if offset >= d.len() { break }
+        cursor = offset + 1
+        if offset + LOCAL_MARK_SIZE > d.len() { continue }
+        match read_header(d, offset, MAX_DECODED - decoded) {
+            .Skip => {}
+            .Stop { message } => {
+                stop = .Some(message.clone())
+                break
+            }
+            .Found { header, is_cache } => {
+                let ready = Inflated.Broken
+                if is_cache {
+                    // Whether the scan resumes after this record depends on its bytes.
+                    let bytes = inflate(d, header)
+                    let good = match bytes { .Good { .. } => true, _ => false }
+                    if !good { continue }
+                    ready = move bytes
+                }
+                cursor = header.payload_at + header.packed
+                decoded += header.size
+                packed += header.packed
+                headers.push(Header { name: header.name.clone(), offset: header.offset, payload_at: header.payload_at, packed: header.packed, size: header.size, crc: header.crc, is_done: is_cache })
+                early.push(move ready)
+                if headers.len() > MAX_STREAMS {
+                    stop = .Some("unreasonable number of streams")
+                    break
+                }
+            }
+        }
+    }
+    let bodies: Vec<Inflated> = []
+    if packed >= PARALLEL_BYTES { bodies = std.tasks.par_map_dynamic(headers, 1, { (h: Header) -> Inflated => inflate_later(d, h) }) }
+    else { for h in headers { bodies.push(inflate_later(d, h)) } }
+    for i in 0..headers.len() {
+        if headers[i].is_done { bodies[i] = std.mem.replace(mut early[i], Inflated.Broken) }
+    }
+    collect(move headers, move bodies, stop, std.bytes.load_u32_be(d, 0).to_u64(), version)?
+}
+
+fn collect(move headers: Vec<Header>, move bodies: Vec<Inflated>, stop: Option<str>, file_id: u64, version: u64) -> Archive fails { kit.doc.Stop } {
+    let all: Vec<Stream> = Vec.with_capacity(headers.len())
+    for i in 0..headers.len() {
+        match std.mem.replace(mut bodies[i], Inflated.Broken) {
+            Inflated.Broken => fail failed("invalid compressed SLDPRT stream ${kit.solidworks.repr(headers[i].name)}"),
+            Inflated.Mismatch => fail failed("SLDPRT checksum mismatch for ${kit.solidworks.repr(headers[i].name)}"),
+            Inflated.Good { data } => {
+                let h = headers[i]
+                all.push(Stream { name: h.name.clone(), data: move data, offset: h.offset, payload_at: h.payload_at, packed: h.packed, size: h.size, crc: h.crc })
+            }
+        }
+    }
+    if stop is .Some(message) { fail failed(message) }
+    if all.is_empty() { fail failed("no valid compressed SLDPRT streams were found") }
+    let seen: std.Map<str, u64> = std.Map.with_capacity(all.len())
+    let streams: Vec<Stream> = Vec.with_capacity(all.len())
+    for s in move all {
+        if seen.contains_str(s.name) {
+            let at: u64 = seen.get_str(s.name) ?? 0
+            let prior = streams[at]
+            if prior.crc != s.crc || prior.size != s.size || !std.bytes.eq(prior.data, s.data) {
+                fail failed("ambiguous valid stream records for ${kit.solidworks.repr(s.name)}")
+            }
+            continue
+        }
+        let _ = seen.put(s.name.clone(), streams.len())
+        streams.push(move s)
+    }
+    Archive { file_id, version, streams: move streams }
+}
+
+pub fn Archive.index(a: Archive, name: str) -> Option<u64> {
+    for i in 0..a.streams.len() { if a.streams[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Archive.has(a: Archive, name: str) -> bool { a.index(name).is_some() }
+
+/// The stream's bytes, or none of them when it is missing.
+pub fn Archive.bytes(a: Archive, name: str) -> [u8] from { a } {
+    for i in 0..a.streams.len() { if a.streams[i].name == name { return a.streams[i].data[0..] } }
+    a.streams[0].data[0..0]
+}
+
+pub fn Archive.require(a: Archive, name: str) -> [u8] from { a } fails { kit.doc.Stop } {
+    for i in 0..a.streams.len() { if a.streams[i].name == name { return a.streams[i].data[0..] } }
+    fail failed("required stream is missing: ${name}")
+}
