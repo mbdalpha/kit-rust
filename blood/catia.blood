@@ -60,7 +60,7 @@ fn provenance(native_id: str, move spans: Vec<Node>) -> Node {
     record("Provenance", [
         f("adapter", text("catia.v5")),
         f("attributes", dict([])),
-        f("confidence", real("1.0")),
+        f("confidence", real(1.0)),
         f("native_id", text(native_id)),
         f("spans", tuple(move spans)),
     ])
@@ -437,13 +437,13 @@ fn graph_metadata(s: kit.cfv.Stream, p: Part, g: kit.cfv.Graph, class_name: str)
     ])
 }
 
-fn vector(x: str, y: str, z: str) -> Node { record("Vector3", [f("x", real(x)), f("y", real(y)), f("z", real(z))]) }
+fn vector(x: f64, y: f64, z: f64) -> Node { record("Vector3", [f("x", real(x)), f("y", real(y)), f("z", real(z))]) }
 
 fn axis(i: u64) -> Node {
     match i % 3 {
-        0 => vector("1.0", "0.0", "0.0"),
-        1 => vector("0.0", "1.0", "0.0"),
-        _ => vector("0.0", "0.0", "1.0"),
+        0 => vector(1.0, 0.0, 0.0),
+        1 => vector(0.0, 1.0, 0.0),
+        _ => vector(0.0, 0.0, 1.0),
     }
 }
 
@@ -472,7 +472,7 @@ fn planes(s: kit.cfv.Stream, g: kit.cfv.Graph) -> Vec<Node> {
             f("provenance", symbol_source(s, symbol, "reference-plane")),
             f("support_selection_id", none()),
             f("transform", record("Transform", [
-                f("origin", vector("0.0", "0.0", "0.0")),
+                f("origin", vector(0.0, 0.0, 0.0)),
                 f("x_axis", axis(i)), f("y_axis", axis(i + 1)), f("z_axis", axis(i + 2)),
             ])),
         ]))
@@ -831,7 +831,7 @@ fn definition(
 
 fn identity() -> Node {
     let cells: Vec<Node> = []
-    for i in 0..16 { cells.push(real(if i % 5 == 0 { "1.0" } else { "0.0" })) }
+    for i in 0..16 { cells.push(real(if i % 5 == 0 { 1.0 } else { 0.0 })) }
     record("Matrix4", [f("values", tuple(move cells))])
 }
 
@@ -897,7 +897,7 @@ fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha25
     let ready = prepare_all(all)
     let documents: Vec<Node> = []
     let features: u64 = 0
-    let caps = Caps { assemblies: true }
+    let caps = Caps { assemblies: true, external_references: true }
     for i in 0..matches.len() {
         if matches[i].count != 1 { continue }
         let at = matches[i].from
@@ -1061,6 +1061,18 @@ fn check_archive(a: kit.cfv.Archive) fails { Stop } {
     let _ = a.declarations()?
 }
 
+fn default_configuration() -> Node {
+    record("Configuration", [
+        f("active", yes(true)),
+        f("attributes", dict([])),
+        f("id", text("catia:default")),
+        f("name", text("Default")),
+        f("overrides", empty()),
+        f("parent_id", none()),
+        f("suppressed_feature_ids", empty()),
+    ])
+}
+
 /// Builds everything but the assembly. Touches no other file, so it can run on any thread.
 fn base_document(path: str, a: kit.cfv.Archive) -> Base needs { std.tasks.Tasks } fails { Stop } {
     let decls = a.declarations()?
@@ -1069,16 +1081,18 @@ fn base_document(path: str, a: kit.cfv.Archive) -> Base needs { std.tasks.Tasks 
     let digest = hash_all(a, mut parts)
     let sha256 = std.enc.hex_str(digest)
     let doc = Doc {
-        data: [], assembly: none(), bodies: [], payloads: payloads(a, decls, parts, sha256, digest, product)?, caps: Caps {},
+        data: [], assembly: none(), bodies: [], payloads: payloads(a, decls, parts, sha256, digest, product)?,
+        caps: Caps { configurations: true, native_payloads: true, provenance: true, roundtrip: true },
+        configurations: [default_configuration()],
         diagnostics: [], features: [], planes: [], metadata: container_metadata(a, decls, parts, product),
-        source: none(), sha256: sha256.clone(),
+        source: none(), sha256: sha256.clone(), brep: none(),
     }
     let release = kit.cfv.release(a.data)
     doc.source = source_node(if release == "" { "CATIA V5" } else { release }, "V5_CFV2", "catia.v5", path, sha256)
     if !product {
         let PartData { metadata, planes, feature, body, diagnostic } = part_data(a, decls, parts)?
         for field in move metadata { doc.metadata.push(move field) }
-        doc.caps = Caps { bodies: true, history: true, planes: !planes.is_empty() }
+        doc.caps = doc.caps.with(Caps { bodies: true, history: true, planes: !planes.is_empty() })
         doc.planes = move planes
         doc.features = [move feature]
         doc.bodies = [move body]

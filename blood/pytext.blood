@@ -103,3 +103,57 @@ test "every ASCII byte is escaped as Python does" {
         assert (raw.len() == 23) == !special
     }
 }
+
+/// Appends `x` as Python's json module writes it, which is `repr` for finite values.
+pub fn push_real(mut out: std.bytes.Bytes, x: f64) {
+    if x != x {
+        out.push_str("NaN")
+        return
+    }
+    let size = x.abs()
+    if size > 1.7976931348623157e308 {
+        out.push_str(if x < 0.0 { "-Infinity" } else { "Infinity" })
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    let at = s.find("e") ?? s.len()
+    if at < s.len() {
+        out.push_str(s[0..at])
+        let sign_len: u64 = if s.byte(at + 1) == 45 { 1 } else { 0 }
+        out.push_str(if sign_len == 1 { "e-" } else { "e+" })
+        let digits = s[at + 1 + sign_len..s.len()]
+        if digits.len() == 1 { out.push_byte(48) }
+        out.push_str(digits)
+        return
+    }
+    if size == 0.0 || size >= 0.0001 {
+        out.push_str(s)
+        return
+    }
+    // Python turns to an exponent one digit earlier than Blood does: 0.0000123 is 1.23e-05.
+    let first: u64 = 0
+    while first < s.len() && (s.byte(first) < 49 || s.byte(first) > 57) { first += 1 }
+    let point: u64 = if x < 0.0 { 2 } else { 1 }
+    if x < 0.0 { out.push_byte(45) }
+    out.push_byte(s.byte(first))
+    if first + 1 < s.len() {
+        out.push_byte(46)
+        out.push_str(s[first + 1..s.len()])
+    }
+    out.push_str("e-0")
+    out.push_u64(first - point)
+}
+
+test "reals match Python" {
+    let cases: [(f64, str); 14] = [
+        (0.1, "0.1"), (100.0, "100.0"), (1e15, "1000000000000000.0"), (1e16, "1e+16"), (123456789012345680.0, "1.2345678901234568e+17"),
+        (0.0001, "0.0001"), (0.00001, "1e-05"), (0.0000123, "1.23e-05"), (-0.000045, "-4.5e-05"), (1.5e-7, "1.5e-07"),
+        (-0.0, "-0.0"), (5e-324, "5e-324"), (1e100, "1e+100"), (9999999999999998.0, "9999999999999998.0"),
+    ]
+    for c in cases {
+        let out = std.bytes.Bytes.new()
+        push_real(mut out, c.0)
+        assert out.to_str()? == c.1
+    }
+}

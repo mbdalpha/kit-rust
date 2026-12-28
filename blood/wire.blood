@@ -8,7 +8,9 @@ pub struct Field { key: str, value: Node }
 pub enum Node {
     Null,
     Bool { value: bool },
-    Int { value: u64 },
+    Int { value: i64 },
+    Real { value: f64 },
+    /// JSON text that is already final, such as an integer beyond 64 bits.
     Raw { value: str },
     Text { value: str },
     Enum { name: str, value: str },
@@ -16,6 +18,9 @@ pub enum Node {
     /// A range of the file that the enclosing document was read from.
     Slice { at: u64, len: u64 },
     Tuple { value: Vec<Node> },
+    List { value: Vec<Node> },
+    /// A frozenset, which the caller has put in the order Python writes.
+    Set { value: Vec<Node> },
     Dict { value: Vec<Field> },
     Doc { value: Box<Doc> },
 }
@@ -33,15 +38,34 @@ pub struct Doc {
     metadata: Vec<Field>
     source: Node
     sha256: str
+    brep: Node
+    configurations: Vec<Node> = []
+    materials: Vec<Node> = []
+    meshes: Vec<Node> = []
+    parameters: Vec<Node> = []
+    selections: Vec<Node> = []
+    sketches: Vec<Node> = []
+    units: str = "mm"
 }
 
 @derive(Copy)
 pub struct Caps {
     assemblies: bool = false
+    assembly_mates: bool = false
     bodies: bool = false
     brep: bool = false
     component_documents: bool = false
+    configurations: bool = false
+    sketches: bool = false
+    expressions: bool = false
+    external_references: bool = false
+    materials: bool = false
+    native_payloads: bool = false
+    parameters: bool = false
     history: bool = false
+    provenance: bool = false
+    roundtrip: bool = false
+    selections: bool = false
     planes: bool = false
     tessellation: bool = false
 }
@@ -49,20 +73,32 @@ pub struct Caps {
 pub fn Caps.with(a: Caps, b: Caps) -> Caps {
     Caps {
         assemblies: a.assemblies || b.assemblies,
+        assembly_mates: a.assembly_mates || b.assembly_mates,
         bodies: a.bodies || b.bodies,
         brep: a.brep || b.brep,
         component_documents: a.component_documents || b.component_documents,
+        configurations: a.configurations || b.configurations,
+        sketches: a.sketches || b.sketches,
+        expressions: a.expressions || b.expressions,
+        external_references: a.external_references || b.external_references,
+        materials: a.materials || b.materials,
+        native_payloads: a.native_payloads || b.native_payloads,
+        parameters: a.parameters || b.parameters,
         history: a.history || b.history,
+        provenance: a.provenance || b.provenance,
+        roundtrip: a.roundtrip || b.roundtrip,
+        selections: a.selections || b.selections,
         planes: a.planes || b.planes,
         tessellation: a.tessellation || b.tessellation,
     }
 }
 
 pub fn text(s: str) -> Node { Node.Text(s.clone()) }
-pub fn int(n: u64) -> Node { Node.Int(n) }
+pub fn int(n: u64) -> Node { Node.Int(n.to_i64()) }
+pub fn signed(n: i64) -> Node { Node.Int(n) }
 pub fn yes(b: bool) -> Node { Node.Bool(b) }
 pub fn none() -> Node { Node.Null }
-pub fn real(s: str) -> Node { Node.Raw(s.clone()) }
+pub fn real(x: f64) -> Node { Node.Real(x) }
 pub fn choice(name: str, value: str) -> Node { Node.Enum { name: name.clone(), value: value.clone() } }
 pub fn tuple(move items: Vec<Node>) -> Node { Node.Tuple(move items) }
 pub fn empty() -> Node { Node.Tuple([]) }
@@ -176,11 +212,15 @@ fn Pen.list(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fa
     p.close(93, depth)
 }
 
-fn Pen.tuple(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
+fn Pen.tagged(mut p: Pen, tag: str, items: [Node], data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
     p.open(123, depth)
-    p.key("$$tuple")
+    p.key(tag)
     p.list(items, data, depth + 1)?
     p.close(125, depth)
+}
+
+fn Pen.tuple(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
+    p.tagged("$$tuple", items, data, depth)?
 }
 
 fn Pen.dict(mut p: Pen, fields: [Field], data: [u8], depth: u64, skip_wrappers: bool) needs { Sink } fails { std.sys.IoError } {
@@ -219,7 +259,8 @@ fn Pen.node(mut p: Pen, node: Node, data: [u8], depth: u64) needs { Sink } fails
     match node {
         .Null => p.out.push_str("null"),
         .Bool(b) => p.out.push_str(if b { "true" } else { "false" }),
-        .Int(n) => p.out.push_u64(n),
+        .Int(n) => p.out.push_i64(n),
+        .Real(x) => kit.pytext.push_real(mut p.out, x),
         .Raw(s) => p.out.push_str(s),
         .Text(s) => p.string(s),
         .Enum { name, value } => {
@@ -234,7 +275,9 @@ fn Pen.node(mut p: Pen, node: Node, data: [u8], depth: u64) needs { Sink } fails
         .Blob(bytes) => p.blob(bytes, depth)?,
         // The digest form runs before the document owns its file, so it must not touch `data`.
         .Slice { at, len } => { if p.digest { p.out.push_str("null") } else { p.blob(data[at..at + len], depth)? } }
-        .Tuple(items) => p.tuple(items, data, depth)?,
+        .Tuple(items) => p.tagged("$$tuple", items, data, depth)?,
+        .Set(items) => p.tagged("$$frozenset", items, data, depth)?,
+        .List(items) => p.list(items, data, depth)?,
         .Dict(fields) => p.dict(fields, data, depth, false)?,
         .Doc(doc) => p.doc(doc.view_of()[0], depth)?,
     }
@@ -248,20 +291,25 @@ fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
 }
 
 fn capability_names(caps: Caps) -> Vec<Node> {
-    let all: [(str, bool); 13] = [
+    let all: [(str, bool); 18] = [
         ("assemblies", caps.assemblies),
+        ("assembly_mates", caps.assembly_mates),
         ("body_structure", caps.bodies),
         ("brep", caps.brep),
         ("component_documents", caps.component_documents),
-        ("configurations", true),
-        ("external_references", caps.assemblies),
-        ("native_payloads", true),
+        ("configurations", caps.configurations),
+        ("editable_sketches", caps.sketches),
+        ("expressions", caps.expressions),
+        ("external_references", caps.external_references),
+        ("materials", caps.materials),
+        ("native_payloads", caps.native_payloads),
+        ("parameters", caps.parameters),
         ("parametric_history", caps.history),
-        ("provenance", true),
-        ("roundtrip_metadata", true),
+        ("provenance", caps.provenance),
+        ("roundtrip_metadata", caps.roundtrip),
+        ("selections", caps.selections),
         ("support_planes", caps.planes),
         ("tessellation", caps.tessellation),
-        ("", false),
     ]
     let names: Vec<Node> = []
     for item in all { if item.1 { names.push(choice("Capability", item.0)) } }
@@ -283,18 +331,6 @@ pub fn source_node(application: str, container: str, format: str, path: str, sha
     ])
 }
 
-fn default_configuration() -> Node {
-    record("Configuration", [
-        f("active", yes(true)),
-        f("attributes", dict([])),
-        f("id", text("catia:default")),
-        f("name", text("Default")),
-        f("overrides", empty()),
-        f("parent_id", none()),
-        f("suppressed_feature_ids", empty()),
-    ])
-}
-
 fn Pen.member(mut p: Pen, key: str, depth: u64) {
     p.next(depth)
     p.key(key)
@@ -302,7 +338,6 @@ fn Pen.member(mut p: Pen, key: str, depth: u64) {
 
 fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) needs { Sink } fails { std.sys.IoError } {
     let inner = depth + 1
-    let nothing: Vec<Node> = []
     p.open(123, depth)
     p.key("$$type")
     p.string("CadDocument")
@@ -311,7 +346,7 @@ fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) needs { Sink } fails { std.sys.IoEr
     p.member("bodies", depth)
     p.tuple(doc.bodies, doc.data, inner)?
     p.member("brep", depth)
-    p.out.push_str("null")
+    p.node(doc.brep, doc.data, inner)?
     p.member("brep_payloads", depth)
     // The first payload is always the native document, which the digest leaves out.
     p.tuple(if p.digest { doc.payloads[1..] } else { doc.payloads[0..] }, doc.data, inner)?
@@ -321,31 +356,31 @@ fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) needs { Sink } fails { std.sys.IoEr
     p.list(capability_names(doc.caps), doc.data, inner + 1)?
     p.close(125, inner)
     p.member("configurations", depth)
-    p.tuple([default_configuration()], doc.data, inner)?
+    p.tuple(doc.configurations, doc.data, inner)?
     p.member("diagnostics", depth)
     p.tuple(doc.diagnostics, doc.data, inner)?
     p.member("feature_timeline", depth)
     p.tuple(doc.features, doc.data, inner)?
     p.member("materials", depth)
-    p.tuple(nothing, doc.data, inner)?
+    p.tuple(doc.materials, doc.data, inner)?
     p.member("meshes", depth)
-    p.tuple(nothing, doc.data, inner)?
+    p.tuple(doc.meshes, doc.data, inner)?
     p.member("metadata", depth)
     p.dict(doc.metadata, doc.data, inner, p.digest)?
     p.member("parameters", depth)
-    p.tuple(nothing, doc.data, inner)?
+    p.tuple(doc.parameters, doc.data, inner)?
     p.member("schema_version", depth)
     p.string("1.0")
     p.member("selections", depth)
-    p.tuple(nothing, doc.data, inner)?
+    p.tuple(doc.selections, doc.data, inner)?
     p.member("sketches", depth)
-    p.tuple(nothing, doc.data, inner)?
+    p.tuple(doc.sketches, doc.data, inner)?
     p.member("source", depth)
     if p.digest { p.node(blank_source(), doc.data, inner)? } else { p.node(doc.source, doc.data, inner)? }
     p.member("support_planes", depth)
     p.tuple(doc.planes, doc.data, inner)?
     p.member("units", depth)
-    p.node(choice("UnitSystem", "mm"), doc.data, inner)?
+    p.node(choice("UnitSystem", doc.units), doc.data, inner)?
     p.close(125, depth)
 }
 
