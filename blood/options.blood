@@ -1,0 +1,280 @@
+namespace kit.options
+
+/// How many arguments an option or a positional takes, and what it does.
+@derive(Copy, Eq)
+pub enum Take { Flag, Help, Version, One, Maybe, Rest, Command }
+
+/// One option (with flags) or positional (without) of a parser. `shown` is its name in error messages.
+pub struct Rule { flags: Vec<str>, shown: str, take: Take, choices: Vec<str>, required: bool }
+
+pub struct Parser { prog: str, usage: str, help: str, rules: Vec<Rule>, abbreviate: bool }
+
+/// What a parser read. `values[i]` belongs to `rules[i]`; a flag that is present holds empty text.
+pub struct Parsed { values: Vec<Option<str>>, rest: Vec<str>, extras: Vec<str> }
+
+/// The reasons why parsing ends the program.
+pub enum Quit { Shown { text: str }, Wrong { text: str } }
+
+pub fn flag(move names: Vec<str>) -> Rule { Rule { shown: std.text.join(names, "/"), flags: move names, take: .Flag, choices: [], required: false } }
+
+pub fn option(move names: Vec<str>, move choices: Vec<str>) -> Rule {
+    Rule { shown: std.text.join(names, "/"), flags: move names, take: .One, choices: move choices, required: false }
+}
+
+pub fn needed(move names: Vec<str>) -> Rule { Rule { shown: std.text.join(names, "/"), flags: move names, take: .One, choices: [], required: true } }
+
+pub fn help_rule() -> Rule { Rule { shown: "-h/--help", flags: ["-h", "--help"], take: .Help, choices: [], required: false } }
+
+pub fn positional(shown: str, take: Take, move choices: Vec<str>) -> Rule {
+    Rule { shown: shown.clone(), flags: [], take, choices: move choices, required: take != .Maybe && take != .Rest }
+}
+
+/// An option as written: which rule, under which name, and what follows it in the same argument.
+struct Seen { rule: Option<u64>, name: str, equals: bool, given: Option<str> }
+
+fn seen(rule: u64, name: str, equals: bool, move given: Option<str>) -> Seen { Seen { rule: .Some(rule), name: name.clone(), equals, given: move given } }
+
+/// Whether text starts as Python's pattern `-\.?\d` does.
+fn is_negative_number(text: str) -> bool {
+    let at: u64 = if text.len() > 1 && text.byte(1) == 46 { 2 } else { 1 }
+    at < text.len() && text.byte(at) >= 48 && text.byte(at) <= 57
+}
+
+fn Parser.wrong(p: Parser, message: str) -> Quit { Quit.Wrong { text: "${p.usage}${p.prog}: error: ${message}\n" } }
+
+fn Parser.wrong_for(p: Parser, rule: u64, message: str) -> Quit { p.wrong("argument ${p.rules[rule].shown}: ${message}") }
+
+fn Parser.named(p: Parser, name: str) -> Option<u64> {
+    for i in 0..p.rules.len() { for f in p.rules[i].flags { if f == name { return .Some(i) } } }
+    .None
+}
+
+/// Every option an argument can mean. `.None` says that it is a positional.
+fn Parser.read_option(p: Parser, arg: str) -> Option<Vec<Seen>> {
+    if arg.len() < 1 || arg.byte(0) != 45 { return .None }
+    let whole: Option<u64> = p.named(arg)
+    if whole is .Some(i) { return .Some([seen(i, arg, false, .None)]) }
+    if arg.len() == 1 { return .None }
+    let cut = arg.find("=") ?? arg.len()
+    let front = arg[0..cut].clone()
+    let back: Option<str> = if cut < arg.len() { .Some(arg[cut + 1..arg.len()].clone()) } else { .None }
+    if cut < arg.len() {
+        let before: Option<u64> = p.named(front)
+        if before is .Some(i) { return .Some([seen(i, front, true, move back)]) }
+    }
+    let found: Vec<Seen> = []
+    let long = arg.byte(1) == 45
+    for i in 0..p.rules.len() {
+        for f in p.rules[i].flags {
+            if !long && f.len() == 2 && f.byte(1) == arg.byte(1) { found.push(seen(i, f, false, .Some(arg[2..arg.len()].clone()))) }
+            else if p.abbreviate && f.starts_with(front) { found.push(seen(i, f, cut < arg.len(), back.clone())) }
+        }
+    }
+    if found.len() > 0 { return .Some(move found) }
+    if is_negative_number(arg) || arg.contains(" ") { return .None }
+    .Some([Seen { rule: .None, name: arg.clone(), equals: false, given: .None }])
+}
+
+struct Run { args: Vec<str>, kinds: Vec<u8>, options: Vec<Option<Vec<Seen>>>, parsed: Parsed, left: Vec<u64>, present: Vec<bool> }
+
+const POSITIONAL: u8 = 65
+const DASHES: u8 = 45
+const OPTION: u8 = 79
+
+/// Reads arguments as Python's `ArgumentParser.parse_known_args` does, with errors in the same order.
+pub fn Parser.parse(p: Parser, args: Vec<str>) -> Parsed fails { Quit } {
+    let r = Run { args: args.clone(), kinds: [], options: [], parsed: Parsed { values: [], rest: [], extras: [] }, left: [], present: [] }
+    let literal = false
+    let last: Option<u64> = .None
+    for i in 0..args.len() {
+        if literal {
+            r.kinds.push(POSITIONAL)
+            r.options.push(.None)
+        }
+        else if args[i] == "--" {
+            literal = true
+            r.kinds.push(DASHES)
+            r.options.push(.None)
+        } else {
+            let found: Option<Vec<Seen>> = p.read_option(args[i])
+            if found.is_some() { last = .Some(i) }
+            r.kinds.push(if found.is_some() { OPTION } else { POSITIONAL })
+            r.options.push(move found)
+        }
+    }
+    for i in 0..p.rules.len() {
+        r.parsed.values.push(.None)
+        r.present.push(false)
+        if p.rules[i].flags.len() == 0 { r.left.push(i) }
+    }
+    let at: u64 = 0
+    while last.is_some() && at <= (last ?? 0) {
+        let next = at
+        while r.kinds[next] != OPTION { next += 1 }
+        if at != next {
+            let end = p.take_positionals(mut r, at)?
+            if end > at {
+                at = end
+                continue
+            }
+        }
+        while at < next {
+            r.parsed.extras.push(r.args[at].clone())
+            at += 1
+        }
+        at = p.take_option(mut r, at)?
+    }
+    at = p.take_positionals(mut r, at)?
+    while at < r.args.len() {
+        r.parsed.extras.push(r.args[at].clone())
+        at += 1
+    }
+    let missing: Vec<str> = []
+    for i in 0..p.rules.len() { if p.rules[i].required && !r.present[i] { missing.push(p.rules[i].shown.clone()) } }
+    if missing.len() > 0 { fail p.wrong("the following arguments are required: ${std.text.join(missing, ", ")}") }
+    let Run { parsed, .. } = move r
+    move parsed
+}
+
+/// Reads arguments and refuses what no rule takes.
+pub fn Parser.parse_all(p: Parser, args: Vec<str>) -> Parsed fails { Quit } {
+    let parsed = p.parse(args)?
+    if parsed.extras.len() > 0 { fail p.unrecognized(parsed.extras) }
+    move parsed
+}
+
+pub fn Parser.unrecognized(p: Parser, extras: Vec<str>) -> Quit { p.wrong("unrecognized arguments: ${std.text.join(extras, " ")}") }
+
+fn Parser.take_option(p: Parser, mut r: Run, at: u64) -> u64 fails { Quit } {
+    let found: Vec<Seen> = r.options[at].clone() ?? []
+    if found.len() > 1 {
+        let names: Vec<str> = []
+        for item in found { names.push(item.name.clone()) }
+        fail p.wrong("ambiguous option: ${r.args[at]} could match ${std.text.join(names, ", ")}")
+    }
+    let now = found[0].clone()
+    let todo: Vec<(u64, Option<str>)> = []
+    let stop = at + 1
+    while true {
+        if now.rule is .Some(rule) {
+            let one = p.rules[rule].take == .One
+            if now.given is .Some(given) {
+                if one {
+                    todo.push((rule, .Some(given.clone())))
+                    break
+                }
+                if now.name.byte(1) == 45 || given == "" || now.equals || given.byte(0) == 45 {
+                    fail p.wrong_for(rule, "ignored explicit argument ${kit.pytext.repr_printable(given)}")
+                }
+                // `-xyz` means `-x -y -z` when `-x` takes no argument.
+                todo.push((rule, .None))
+                let size = first_size(given)
+                let name = "-${given[0..size]}"
+                let next: Option<u64> = p.named(name)
+                if next.is_none() {
+                    r.parsed.extras.push("-${given}")
+                    break
+                }
+                let tail = given[size..given.len()].clone()
+                let equals = tail.starts_with("=")
+                now = Seen { rule: next, name, equals, given: if tail == "" { .None } else { .Some(if equals { tail[1..tail.len()].clone() } else { tail.clone() }) } }
+            } else {
+                if one {
+                    if stop >= r.args.len() || r.kinds[stop] != POSITIONAL { fail p.wrong_for(rule, "expected one argument") }
+                    todo.push((rule, .Some(r.args[stop].clone())))
+                    stop += 1
+                } else { todo.push((rule, .None)) }
+                break
+            }
+        } else {
+            r.parsed.extras.push(r.args[at].clone())
+            return stop
+        }
+    }
+    for item in todo {
+        r.present[item.0] = true
+        match p.rules[item.0].take {
+            .Help | .Version => fail Quit.Shown { text: if p.rules[item.0].take == .Help { p.help.clone() } else { "0.1.0\n" } },
+            _ => {}
+        }
+        let value = item.1.clone() ?? ""
+        if item.1.is_some() { p.check_choice(item.0, value)? }
+        r.parsed.values[item.0] = .Some(move value)
+    }
+    stop
+}
+
+fn first_size(text: str) -> u64 {
+    let b = text.byte(0)
+    if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+}
+
+fn Parser.check_choice(p: Parser, rule: u64, value: str) fails { Quit } {
+    if p.rules[rule].choices.len() == 0 { return }
+    let shown: Vec<str> = []
+    for choice in p.rules[rule].choices {
+        if choice == value { return }
+        shown.push("'${choice}'")
+    }
+    fail p.wrong_for(rule, "invalid choice: ${kit.pytext.repr_printable(value)} (choose from ${std.text.join(shown, ", ")})")
+}
+
+fn skip_dashes(kinds: [u8], from: u64) -> u64 {
+    let at = from
+    while at < kinds.len() && kinds[at] == DASHES { at += 1 }
+    at
+}
+
+/// How many arguments each of the first `count` positionals takes, if all of them fit.
+fn Parser.fit(p: Parser, r: Run, count: u64, from: u64) -> Option<Vec<u64>> {
+    let sizes: Vec<u64> = []
+    let at = from
+    for i in 0..count {
+        let start = at
+        let take = p.rules[r.left[i]].take
+        if take == .Rest { at = r.kinds.len() } else {
+            at = skip_dashes(r.kinds, at)
+            let here = at < r.kinds.len() && r.kinds[at] == POSITIONAL
+            if !here && take != .Maybe { return .None }
+            if take == .Command { at = r.kinds.len() }
+            else if here { at = skip_dashes(r.kinds, at + 1) }
+        }
+        sizes.push(at - start)
+    }
+    if at < r.kinds.len() && r.kinds[at] == OPTION { while sizes.len() > 0 && sizes[sizes.len() - 1] == 0 { let _ = sizes.try_pop() } }
+    .Some(move sizes)
+}
+
+fn Parser.take_positionals(p: Parser, mut r: Run, from: u64) -> u64 fails { Quit } {
+    let sizes: Vec<u64> = []
+    let count = r.left.len()
+    while count > 0 {
+        let fit: Option<Vec<u64>> = p.fit(r, count, from)
+        if fit is .Some(found) {
+            sizes = found.clone()
+            break
+        }
+        count -= 1
+    }
+    let at = from
+    for i in 0..sizes.len() {
+        let rule = r.left[i]
+        let take = p.rules[rule].take
+        let given: Vec<str> = []
+        // Only a `--` in front of a command goes away, because later ones belong to the command.
+        let dropped = take == .Rest || (take == .Command && r.kinds[at] != DASHES)
+        for k in at..at + sizes[i] {
+            if !dropped && r.kinds[k] == DASHES { dropped = true } else { given.push(r.args[k].clone()) }
+        }
+        at += sizes[i]
+        r.present[rule] = true
+        if take == .Rest { r.parsed.rest = move given }
+        else if given.len() > 0 {
+            p.check_choice(rule, given[0])?
+            r.parsed.values[rule] = .Some(given[0].clone())
+            if take == .Command { r.parsed.rest = given[1..given.len()].to_vec() }
+        }
+    }
+    r.left = r.left[sizes.len()..r.left.len()].to_vec()
+    at
+}

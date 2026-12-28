@@ -1,0 +1,307 @@
+namespace kit.model
+
+/// What a writer cannot store, and whether it stores typed materials. The other writers store everything.
+const FUSION_LACKS: [str; 4] = ["assembly_mates", "external_references", "roundtrip_metadata", "tessellation"]
+
+/// Findings about one document, sorted and without repeats, as Python lists them.
+struct Findings { list: Vec<str> }
+
+fn Findings.stop(mut f: Findings, what: str) fails { kit.doc.Stop } {
+    if f.list.len() == 0 { return }
+    f.list.sort_by(|a, b| {
+        let x: [u8] = a
+        let y: [u8] = b
+        std.bytes.cmp(x, y)
+    })
+    let kept: Vec<str> = []
+    for i in 0..f.list.len() { if i == 0 || f.list[i] != f.list[i - 1] { kept.push(f.list[i].clone()) } }
+    fail value_error("${what}: ${std.text.join(kept, "; ")}")
+}
+
+fn Model.source_of(m: Model, part: u32) -> str fails { kit.doc.Stop } {
+    m.shown(m.get(m.get(part, kit.schema.N_SOURCE)?, kit.schema.N_PATH)?)?
+}
+
+/// Whether an enum field holds a value that Kit gives a meaning to.
+fn Model.is_portable(m: Model, node: u32, kind: u16) -> bool fails { kit.doc.Stop } {
+    m.check_hash(node, false)?
+    if m.is_str(node, "native") { return false }
+    for i in kit.schema.ENUM_FROM[kind.to_u64()].to_u64()..kit.schema.ENUM_FROM[kind.to_u64() + 1].to_u64() {
+        if m.is_str(node, kit.schema.ENUM_VALUES[i]) { return true }
+    }
+    false
+}
+
+/// Refuses what Python Kit refuses between `CheckPortable` and the writer. `suffix` is the destination's, folded.
+pub fn Model.check_write(m: Model, writer: str, suffix: str) fails { kit.doc.Stop } {
+    let parts = m.documents(m.root)?
+    if writer != "interchange.json" { m.check_custody(parts)? }
+    if writer != "interchange.json" && writer != "fusion.f3d" {
+        for part in parts {
+            if m.truth(m.get(part, kit.schema.N_MATERIALS)?) { fail value_error("${writer} does not support typed material density and color") }
+        }
+    }
+    m.check_research(parts)?
+    m.check_parameters(parts)?
+    m.check_supports(parts)?
+    for part in parts { m.check_part_text(part)? }
+    if writer != "solidworks.sldprt" || !m.is_cold_read(m.root)? { m.check_history(parts)? }
+    if !m.is_supported(writer, suffix)? { fail failed("AdapterNotFoundError", "${writer} does not support the destination") }
+    let locked: Vec<str> = []
+    for part in parts { if m.meta(part, "fusion.read_only")? == TRUE { locked.push(m.source_of(part)?) } }
+    if locked.len() > 0 { fail value_error("read-only Fusion histories cannot be exported: ${std.text.join(locked, "; ")}") }
+    if writer == "freecad.fcstd" { m.check_profiles(parts)? }
+    m.assert_valid(m.root)?
+    if writer == "fusion.f3d" { m.check_loss(parts)? }
+}
+
+fn Model.check_custody(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let brep = false
+    let mesh = false
+    for part in parts {
+        let mark: Option<u32> = m.entry(m.get(part, kit.schema.N_METADATA)?, "kit.filtered_payload_roles")
+        if mark is .Some(roles) {
+            let first = false
+            let second = false
+            let good = m.cell(roles).tag == .Tuple && m.truth(roles)
+            for role in m.links_of(roles) {
+                if m.is_str(role, "brep") && !first { first = true }
+                else if m.is_str(role, "tessellation") && !second { second = true }
+                else { good = false }
+            }
+            if !good { fail value_error("Invalid JSON retained payload custody marker") }
+            if first { brep = true }
+            if second { mesh = true }
+        }
+    }
+    if brep || mesh {
+        let names = if brep && mesh { "brep, tessellation" } else if brep { "brep" } else { "tessellation" }
+        fail value_error("RetainedPayload records excluded by JSON read filters (${names}). Reopen the original source with those geometry filters enabled")
+    }
+}
+
+fn Model.check_research(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let found = Findings { list: [] }
+    for part in parts {
+        if !m.meta_is(part, "kit.research_read_status", "unqualified")? { continue }
+        let source = m.get(part, kit.schema.N_SOURCE)?
+        let path = m.get(source, kit.schema.N_PATH)?
+        found.list.push(m.shown(if m.truth(path) { path } else { m.get(source, kit.schema.N_FORMAT_ID)? })?)
+    }
+    found.stop("unqualified research documents cannot be exported")?
+}
+
+/// Refuses inch dimensions and equations that the SOLIDWORKS reader could not resolve.
+fn Model.check_parameters(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let inches = Findings { list: [] }
+    let equations = Findings { list: [] }
+    for part in parts {
+        let targets = m.meta(part, "solidworks.unresolvedEquationReferences")?
+        if m.cell(targets).tag == .Tuple && m.truth(targets) { equations.list.push("${m.source_of(part)?}: ${m.repr(targets)?}") }
+        for item in m.items(part, kit.schema.N_PARAMETERS)? {
+            if m.attribute(item, "unresolved_inch_dimension")? == TRUE { inches.list.push("${m.source_of(part)?}: ${m.id_text(item)?}") }
+            let names = m.attribute(item, "unresolved_equation_references")?
+            if m.cell(names).tag == .Tuple && m.truth(names) {
+                equations.list.push("${m.source_of(part)?}: ${m.id_text(item)?}: ${m.repr(names)?}")
+            }
+        }
+    }
+    inches.stop("unresolved SOLIDWORKS inch dimensions")?
+    equations.stop("unresolved SOLIDWORKS equation references")?
+}
+
+fn Model.is_sldprt(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    if !m.is_text(node) { fail crash("a format name that is not text") }
+    let name: [u8] = kit.pytext.fold_ascii_key(m.shown(node)?)
+    name == b"solidworks.sldprt"
+}
+
+/// Refuses sketches whose plane a SOLIDWORKS file does not settle.
+fn Model.check_supports(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let found = Findings { list: [] }
+    for part in parts {
+        let native = m.is_sldprt(m.get(m.get(part, kit.schema.N_SOURCE)?, kit.schema.N_FORMAT_ID)?)?
+        for sketch in m.items(part, kit.schema.N_SKETCHES)? {
+            let marks = m.get(sketch, kit.schema.N_ATTRIBUTES)?
+            let from = m.get(sketch, kit.schema.N_PROVENANCE)?
+            let marked = native || m.entry(marks, "support_plane_native_id").is_some() || m.entry(marks, "support_plane_source").is_some()
+                || m.entry(marks, "unframed_support_plane_native_id").is_some()
+            if !marked && from != NULL { marked = m.is_sldprt(m.get(from, kit.schema.N_ADAPTER)?)? }
+            if !marked { continue }
+            let origin = m.attribute(sketch, "support_plane_source")?
+            let unframed = m.attribute(sketch, "unframed_support_plane_native_id")? != NULL
+            if m.is_str(origin, "plane-reference") && !unframed { continue }
+            if m.is_str(origin, "typed-archive-reference") && !unframed {
+                fail kit.doc.Stop.Unported { why: "a SOLIDWORKS sketch plane that only the source archive proves" }
+            }
+            found.list.push("${m.source_of(part)?}: ${m.id_text(sketch)?}")
+        }
+    }
+    found.stop("unqualified SOLIDWORKS sketch support references")?
+}
+
+fn Model.check_part_text(m: Model, part: u32) fails { kit.doc.Stop } {
+    let info = m.meta(part, "solidworks.part_text_properties")?
+    if m.cell(info).tag != .Map || !m.is_str(m.entry(info, "status") ?? NULL, "unsupported") { return }
+    let cause = m.entry(info, "diagnostic") ?? NULL
+    let why = if m.is_text(cause) && m.truth(cause) { " (${m.shown(cause)?})" } else { "" }
+    fail value_error("SOLIDWORKS part text properties are unavailable for writing${why}")
+}
+
+/// Refuses native definitions, then sketches, extents, features and assemblies that Kit does not understand.
+fn Model.check_history(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let native = Findings { list: [] }
+    let found = Findings { list: [] }
+    for part in parts {
+        for step in m.items(part, kit.schema.N_FEATURE_TIMELINE)? {
+            let d = m.get(step, kit.schema.N_DEFINITION)?
+            if !m.is_record(d, kit.schema.T_NATIVE_FEATURE_DEFINITION) { continue }
+            let format = m.shown(m.get(d, kit.schema.N_FORMAT_ID)?)?
+            let kind = m.shown(m.get(d, kit.schema.N_TYPE_ID)?)?
+            native.list.push("${m.source_of(part)?}: ${m.id_text(step)?} (${format}:${kind})")
+        }
+    }
+    native.stop("native-only feature definitions cannot be exported")?
+    for part in parts {
+        m.sketch_findings(part, mut found)?
+        for step in m.items(part, kit.schema.N_FEATURE_TIMELINE)? { m.step_findings(part, step, mut found)? }
+        m.assembly_findings(part, mut found)?
+    }
+    found.stop("native or unresolved required semantics cannot be exported")?
+}
+
+fn Model.sketch_findings(m: Model, part: u32, mut found: Findings) fails { kit.doc.Stop } {
+    let sketches = m.items(part, kit.schema.N_SKETCHES)?
+    if sketches.len() == 0 { return }
+    let parameters = Index.new()
+    for item in m.items(part, kit.schema.N_PARAMETERS)? { let _ = parameters.add(m, m.get(item, kit.schema.N_ID)?, item)? }
+    for sketch in sketches {
+        let entities = Index.new()
+        for item in m.items(sketch, kit.schema.N_ENTITIES)? {
+            let kind = m.get(item, kit.schema.N_KIND)?
+            if m.is_record(m.get(item, kit.schema.N_GEOMETRY)?, kit.schema.T_NATIVE_GEOMETRY) || !m.is_portable(kind, kit.schema.E_GEOMETRY_KIND)? {
+                found.list.push("${m.source_of(part)?}: sketch ${m.id_text(sketch)?} entity ${m.id_text(item)?} (${m.shown(kind)?})")
+            }
+            let _ = entities.add(m, m.get(item, kit.schema.N_ID)?, item)?
+        }
+        let lost = false
+        for id in m.each(m.get(sketch, kit.schema.N_PARAMETER_IDS)?, false)? { if !parameters.has(m, id)? { lost = true } }
+        if lost { found.list.push("${m.source_of(part)?}: sketch ${m.id_text(sketch)?} has missing parameter bindings") }
+        for rule in m.items(sketch, kit.schema.N_CONSTRAINTS)? {
+            let kind = m.get(rule, kit.schema.N_KIND)?
+            let parameter = m.get(rule, kit.schema.N_PARAMETER_ID)?
+            let references = m.items(rule, kit.schema.N_REFERENCES)?
+            let bad = !m.is_portable(kind, kit.schema.E_CONSTRAINT_KIND)? || references.len() == 0
+            for item in references { if !bad && !entities.has(m, m.get(item, kit.schema.N_ENTITY_ID)?)? { bad = true } }
+            if !bad && parameter != NULL && !parameters.has(m, parameter)? { bad = true }
+            if !bad && !m.truth(parameter) {
+                for name in ["distance", "distance_x", "distance_y", "angle", "radius", "diameter"] { if m.is_str(kind, name) { bad = true } }
+            }
+            if bad {
+                found.list.push("${m.source_of(part)?}: sketch ${m.id_text(sketch)?} constraint ${m.id_text(rule)?} (${m.shown(kind)?}) has unresolved semantics or bindings")
+            }
+        }
+    }
+}
+
+fn Model.step_findings(m: Model, part: u32, step: u32, mut found: Findings) fails { kit.doc.Stop } {
+    let d = m.get(step, kit.schema.N_DEFINITION)?
+    let extent = if m.is_record(d, kit.schema.T_SCOPED_EXTRUSION_FEATURE) { m.get(d, kit.schema.NP_EXTRUSION)? } else { d }
+    let extrusion = m.is_record(extent, kit.schema.T_EXTRUSION_FEATURE)
+    if extrusion || m.is_record(extent, kit.schema.T_HOLE_FEATURE) {
+        if extrusion {
+            if m.get(extent, kit.schema.N_LENGTH)? == NULL {
+                found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} length (depthless extrusion reconstruction is unqualified)")
+            }
+            let second = m.get(extent, kit.schema.N_SECOND_END_CONDITION)?
+            if second != NULL && !m.is_portable(second, kit.schema.E_EXTRUSION_END_CONDITION)? {
+                found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} second_end_condition (${m.shown(second)?})")
+            }
+        }
+        let end = m.get(extent, kit.schema.N_END_CONDITION)?
+        if !m.is_portable(end, kit.schema.E_EXTRUSION_END_CONDITION)? {
+            found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} end_condition (${m.shown(end)?})")
+        }
+    }
+    if m.is_record(d, kit.schema.T_FACE_OFFSET) { found.list.push("${m.source_of(part)?}: face offset ${m.id_text(step)?} has no qualified geometry evaluator") }
+    if m.is_record(d, kit.schema.T_DISTANCE_CUT) { found.list.push("${m.source_of(part)?}: distance cut ${m.id_text(step)?} has no qualified geometry evaluator") }
+    let kind = m.get(step, kit.schema.N_KIND)?
+    if !m.is_portable(kind, kit.schema.E_FEATURE_KIND)? { found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} kind (${m.shown(kind)?})") }
+    let operation = m.get(step, kit.schema.N_OPERATION)?
+    if operation != NULL && !m.is_portable(operation, kit.schema.E_BOOLEAN_OPERATION)? {
+        found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} operation (${m.shown(operation)?})")
+    }
+    if m.is_record(d, kit.schema.T_COMBINE_FEATURE) {
+        let inner = m.get(d, kit.schema.N_OPERATION)?
+        if inner != NULL && !m.is_portable(inner, kit.schema.E_BOOLEAN_OPERATION)? {
+            found.list.push("${m.source_of(part)?}: feature ${m.id_text(step)?} definition.operation (${m.shown(inner)?})")
+        }
+    }
+}
+
+fn Model.assembly_findings(m: Model, part: u32, mut found: Findings) fails { kit.doc.Stop } {
+    let assembly = m.get(part, kit.schema.N_ASSEMBLY)?
+    if assembly == NULL { return }
+    for key in ["transform_status", "constraint_status"] {
+        if m.is_str(m.attribute(assembly, key)?, "native-only") {
+            found.list.push("${m.source_of(part)?}: assembly ${m.shown(m.get(assembly, kit.schema.N_ROOT_DEFINITION_ID)?)?} ${key} (native-only)")
+        }
+    }
+    for item in m.items(assembly, kit.schema.N_INSTANCES)? {
+        if m.attribute(item, "transform_resolved")? == FALSE {
+            found.list.push("${m.source_of(part)?}: instance ${m.id_text(item)?} has an unresolved native transform")
+        }
+    }
+}
+
+/// Whether the writer takes this document at this destination.
+fn Model.is_supported(m: Model, writer: str, suffix: str) -> bool fails { kit.doc.Stop } {
+    match writer {
+        "interchange.json" => suffix == ".json",
+        "freecad.fcstd" => suffix == ".fcstd",
+        "catia.v5" => suffix == (if m.get(m.root, kit.schema.N_ASSEMBLY)? == NULL { ".catpart" } else { ".catproduct" }),
+        "fusion.f3d" => {
+            let data = m.get(m.root, kit.schema.N_METADATA)?
+            m.length(data)? == 1 && (m.entry(data, "fusion.authoring").is_some() || m.entry(data, "fusion.native_state").is_some())
+        }
+        _ => fail kit.doc.Stop.Unported { why: "to ${writer}" },
+    }
+}
+
+fn Model.check_profiles(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    for part in parts {
+        for sketch in m.items(part, kit.schema.N_SKETCHES)? {
+            let profiles = m.get(sketch, kit.schema.N_CLOSED_PROFILE_ENTITY_IDS)?
+            if !m.truth(profiles) { continue }
+            let entities = Index.new()
+            for item in m.items(sketch, kit.schema.N_ENTITIES)? { let _ = entities.add(m, m.get(item, kit.schema.N_ID)?, item)? }
+            for profile in m.each(profiles, false)? {
+                for id in m.each(profile, false)? {
+                    if !entities.has(m, id)? {
+                        fail value_error("${m.source_of(part)?}: profile member ${m.repr(id)?} is outside sketch ${m.repr(m.get(sketch, kit.schema.N_ID)?)?}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Refuses a document that declares or holds something a Fusion file cannot.
+fn Model.check_loss(m: Model, parts: Vec<u32>) fails { kit.doc.Stop } {
+    let lost: [bool; 4] = [false, false, false, false]
+    let caps = m.links_of(m.get(m.root, kit.schema.N_CAPABILITIES)?)
+    for i in 0..4 { for item in caps { if m.is_str(item, FUSION_LACKS[i]) { lost[i] = true } } }
+    for part in parts {
+        if m.truth(m.get(part, kit.schema.N_MESHES)?) { lost[3] = true }
+        for item in m.items(part, kit.schema.N_BREP_PAYLOADS)? {
+            if m.field_is(item, kit.schema.N_ROLE, "tessellation")? && m.get(item, kit.schema.N_DATA)? != NULL { lost[3] = true }
+        }
+        let assembly = m.get(part, kit.schema.N_ASSEMBLY)?
+        if assembly == NULL { continue }
+        if m.truth(m.get(assembly, kit.schema.N_MATES)?) { lost[0] = true }
+        for item in m.items(assembly, kit.schema.N_DEFINITIONS)? { if m.truth(m.get(item, kit.schema.N_SOURCE_PATH)?) { lost[1] = true } }
+    }
+    let names: Vec<str> = []
+    for i in 0..4 { if lost[i] { names.push(FUSION_LACKS[i].clone()) } }
+    if names.len() > 0 { fail failed("CapabilityLossError", "fusion.f3d cannot preserve capabilities: ${std.text.join(names, ", ")}") }
+}

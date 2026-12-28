@@ -1,0 +1,94 @@
+namespace kit.child
+
+extern service Signals {
+    fn procmask(how: i32, mut set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "sigprocmask";
+    fn wait(mut set: std.sys.SigSet, mut number: std.sys.SpawnStatus) -> i32 = "sigwait";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+    fn kill(pid: i32, number: i32) -> i32 = "kill";
+    fn pid() -> i32 = "getpid";
+    fn close_from(mut actions: std.sys.SpawnActions, from: i32) -> i32 = "posix_spawn_file_actions_addclosefrom_np";
+}
+
+const SIGPIPE: i32 = 13
+const SIGXFSZ: i32 = 25
+const SIGCHLD: i32 = 17
+const SIGSTOP: i32 = 19
+const SIGTSTP: i32 = 20
+/// SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGTSTP and SIGCONT, which the launcher passes on.
+const FORWARDED: [i32; 8] = [2, 15, 1, 3, 10, 12, 20, 18]
+const SIG_BLOCK: i32 = 0
+const SIG_UNBLOCK: i32 = 1
+
+fn set_of(numbers: [i32]) -> std.sys.SigSet {
+    let words: [u64; 16] = [0; 16]
+    for n in numbers { words[0] = words[0] | (1 << (n - 1).to_u64()) }
+    std.sys.SigSet { words }
+}
+
+/// Runs a program in a session of its own, passes signals on to it, and returns its exit code, or a negative signal number.
+pub fn run(argv: Vec<str>) -> i64 needs { std.sys.Env, Signals, std.sys.ProcSys } fails { kit.doc.Stop } {
+    let env: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(entry.key.view_of())
+        line.push_byte(61)
+        line.push_bytes(entry.value.view_of())
+        env.push(line.to_str() catch { _ => fail kit.doc.Stop.Unported { why: "an environment variable that is not UTF-8" } })
+    }
+    let watched = set_of([SIGCHLD])
+    for n in FORWARDED { watched.words[0] = watched.words[0] | (1 << (n - 1).to_u64()) }
+    let before = set_of([])
+    // Blocked signals wait in the kernel, so none is lost between here and the first wait.
+    let _ = Signals.procmask(SIG_BLOCK, mut watched, mut before)
+    let pid = start(argv, env, before) catch {
+        code => {
+            let _ = Signals.procmask(SIG_UNBLOCK, mut watched, mut before)
+            fail if code.code == 2 { kit.paths.failed("FileNotFoundError", "[Errno 2] No such file or directory: ${kit.pytext.repr_printable(argv[0])}") }
+                else { kit.doc.Stop.Unported { why: "a Python interpreter that does not start" } }
+        }
+    }
+    while true {
+        let status = std.sys.SpawnStatus { value: 0 }
+        let ended = std.sys.ProcSys.wait(pid, mut status, 1) catch { _ => fail kit.doc.Stop.Unported { why: "a script that cannot be waited for" } }
+        if ended == pid {
+            let _ = Signals.procmask(SIG_UNBLOCK, mut watched, mut before)
+            let low = status.value & 127
+            return if low == 0 { ((status.value >> 8) & 255).to_i64() } else { -low.to_i64() }
+        }
+        let got = std.sys.SpawnStatus { value: 0 }
+        if Signals.wait(mut watched, mut got) != 0 || got.value == SIGCHLD { continue }
+        if got.value == SIGTSTP {
+            let _ = Signals.kill(pid, SIGSTOP)
+            let _ = Signals.kill(Signals.pid(), SIGSTOP)
+        } else { let _ = Signals.kill(pid, got.value) }
+    }
+    0
+}
+
+fn start(argv: Vec<str>, env: Vec<str>, before: std.sys.SigSet) -> i32 needs { Signals, std.sys.ProcSys } fails { std.os.Errno } {
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    // A new session, the old signal mask, and default handling of what Python resets.
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 140)
+    let mask = before
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut mask)
+    let reset = set_of([SIGPIPE, SIGXFSZ])
+    for n in FORWARDED { reset.words[0] = reset.words[0] | (1 << (n - 1).to_u64()) }
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut reset)
+    let _ = Signals.close_from(mut actions, 3)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, env)?
+    pid.value
+}
+
+/// Ends this process by a signal, as the script ended.
+pub fn die(number: i64) needs { Signals } {
+    let n = number.to_i32()
+    let _ = Signals.signal(n, 0)
+    let set = set_of([n])
+    let old = set_of([])
+    let _ = Signals.procmask(SIG_UNBLOCK, mut set, mut old)
+    let _ = Signals.kill(Signals.pid(), n)
+}

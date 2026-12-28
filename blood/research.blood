@@ -1,0 +1,229 @@
+namespace kit.research
+
+fn value_error(message: str) -> kit.doc.Stop { kit.paths.failed("ValueError", message) }
+
+/// What `kit research` or `kit run` starts.
+pub struct Request { is_run: bool, root: str, tool: str, offline: bool, args: Vec<str> }
+
+struct Plan { script: str, args: Vec<str>, is_legacy: bool }
+
+fn tool_script(tool: str) -> str {
+    match tool {
+        "solidworks" => "SolidworksReader.py",
+        "fusion" => "FusionReader.py",
+        "codec-patch" => "CodecPatch.py",
+        "compare" => "CompareDecoded.py",
+        "corpus" => "Corpus.py",
+        "encoder-round-trip" => "EncoderRoundTrip/Command.py",
+        "controller" => "Controller.py",
+        "supervisor" => "Supervisor.py",
+        _ => "NativeAcceptance/ApiCommand.py",
+    }
+}
+
+fn flag_name(arg: str) -> str { arg[0..arg.find("=") ?? arg.len()].clone() }
+
+fn is_programme(r: Request, root: str) -> bool needs { std.sys.Fs } {
+    if !r.is_run || r.tool != "solidworks" { return false }
+    let has_input = false
+    for arg in r.args {
+        let name = flag_name(arg)
+        if name == "--programme" { return true }
+        if name == "--input" { has_input = true }
+    }
+    !has_input && kit.paths.is_file("${root}/re/automation/EncoderRoundTrip/Programme.py")
+}
+
+/// Checks the checkout and works out the script and its arguments.
+fn plan(r: Request) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, kit.paths.Files, std.os.Libc } fails { kit.doc.Stop } {
+    let root = kit.paths.real(kit.paths.expand(r.root)?)?
+    let name = if is_programme(r, root) { "EncoderRoundTrip/Programme.py" } else if r.is_run { "InferenceGrid/RunFeatureCatalogue.py" } else { tool_script(r.tool) }
+    let base = if root == "/" { "" } else { root.clone() }
+    let script = "${base}/re/automation/${name}"
+    let compares = r.tool == "compare"
+    let good = kit.paths.status("${base}/.git").is_some() && kit.paths.is_folder("${base}/src/convert") && kit.paths.is_file(script)
+    if good && compares { good = kit.paths.is_file("${base}/re/automation/UnifiedExports.py") }
+    if !good {
+        fail value_error(if compares { "Research compare requires a trusted checkout containing re/automation/CompareDecoded.py and UnifiedExports.py" }
+            else { "Selected checkout does not contain the requested PR94 research tool" })
+    }
+    let actual = kit.paths.real(script)?
+    if !actual.starts_with("${base}/") { fail value_error("Research script must remain inside the selected checkout") }
+    let args = r.args.clone()
+    let is_reader = r.tool == "solidworks" || r.tool == "fusion"
+    if r.offline {
+        if !is_reader { fail value_error("--offline requires a solidworks or fusion reader") }
+        for arg in args { if arg.starts_with("--n") && "--native-verify".starts_with(flag_name(arg)) { fail value_error("--offline cannot request native verification") } }
+    }
+    let is_legacy = false
+    if r.is_run && !name.ends_with("Programme.py") {
+        args.push("--batch-format")
+        args.push(r.tool.clone())
+    }
+    else if compares { args = with_first("--unified", args) }
+    else if is_reader || r.tool == "corpus" || r.tool == "encoder-round-trip" {
+        for arg in args {
+            match flag_name(arg) {
+                "--r" | "--ro" | "--roo" | "--root" => fail value_error("Set research --root once, before the tool name"),
+                _ => {}
+            }
+        }
+        args = with_first(root.clone(), args)
+        args = with_first("--root", args)
+        if !r.is_run && is_reader && !r.offline {
+            let asks_help = false
+            for arg in args { if arg == "--help" || arg == "-h" { asks_help = true } }
+            if !asks_help { if kit.pyscan.can_verify(script)? { args.push("--native-verify") } else { is_legacy = true } }
+        }
+    }
+    Plan { script, args, is_legacy }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes(kit.model.raw(text)) }
+
+/// Runs a script of the trusted checkout and returns its exit code. A signal that ended the script ends this process too.
+pub fn run(r: Request) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.FsSys, kit.child.Signals, std.sys.ProcSys, kit.paths.Files, std.os.Libc } fails { kit.doc.Stop } {
+    let p = plan(r)?
+    let python = "python3"
+    let named: Option<str> = std.sys.Env.var("KIT_PYTHON")
+    if named is .Some(path) { if path != "" { python = path.clone() } }
+    let argv: Vec<str> = [python, p.script.clone()]
+    for arg in p.args { argv.push(arg.clone()) }
+    let code = kit.child.run(argv)?
+    if r.offline { say("kit: offline decoding only; native verification pending; vendor acceptance not established\n") }
+    if p.is_legacy && (code == 0 || code == 3) {
+        say("kit: decoding artifacts were preserved; native verification was not performed because the selected checkout lacks the verification capability; update that trusted checkout to enable verification\n")
+        if code == 0 { code = 4 }
+    }
+    if code < 0 { kit.child.die(-code) }
+    (code & 255).to_u8()
+}
+
+fn compare_parser() -> kit.options.Parser {
+    let units: Vec<str> = ["mm", "cm", "m", "in", "ft"]
+    kit.options.Parser {
+        prog: "kit compare", usage: kit.help.compare_usage(), help: kit.help.compare(), abbreviate: true,
+        rules: [
+            kit.options.help_rule(), kit.options.positional("LEFT", .One, []), kit.options.positional("RIGHT", .One, []), kit.options.option(["--root"], []),
+            kit.options.option(["-o", "--output"], []), kit.options.option(["--unit"], units.clone()), kit.options.option(["--left-unit"], units.clone()),
+            kit.options.option(["--right-unit"], units.clone()), kit.options.option(["--pattern"], []), kit.options.option(["--tolerances"], []),
+        ],
+    }
+}
+
+/// Why `kit compare` stops before it has arguments for the research tool.
+pub enum Halt { Quit { quit: kit.options.Quit }, Stop { stop: kit.doc.Stop } }
+
+/// Turns `kit compare LEFT RIGHT` into the arguments of `kit research compare`.
+pub fn compare_args(args: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { Halt } {
+    let v = compare_parser().parse_all(args[1..args.len()].to_vec()) catch { q => fail Halt.Quit { quit: move q } }
+    forward(v) catch { s => fail Halt.Stop { stop: move s } }
+}
+
+fn path_of(value: Option<str>) -> str { kit.paths.normal(value ?? "") }
+
+fn forward(v: kit.options.Parsed) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let left = path_of(v.values[1])
+    let right = path_of(v.values[2])
+    let root = if v.values[3].is_some() { path_of(v.values[3]) } else { kit.presets.find_checkout()? }
+    let output = path_of(v.values[4])
+    if v.values[4].is_none() {
+        let folder = "${kit.paths.home_folder()?}/.kit/Comparisons"
+        output = "${folder}/${kit.presets.new_identity()?}"
+        kit.paths.make_private(folder)?
+    }
+    let pattern = v.values[8].clone() ?? ""
+    if pattern == "" { pattern = pick_pattern(left, right)? }
+    let all: Vec<str> = ["research", "--root", root, "compare", left, right, "--output", output, "--pattern", pattern]
+    if v.values[6].is_some() || v.values[7].is_some() {
+        if v.values[5].is_some() || v.values[6].is_none() || v.values[7].is_none() { fail value_error("Supply either --unit or both --left-unit and --right-unit") }
+        for item in ["--left-unit", v.values[6].clone() ?? "", "--right-unit", v.values[7].clone() ?? ""] { all.push(item.clone()) }
+    } else {
+        all.push("--unit")
+        all.push(v.values[5].clone() ?? "mm")
+    }
+    if v.values[9].is_some() {
+        all.push("--tolerances")
+        all.push(path_of(v.values[9]))
+    }
+    all
+}
+
+struct Walk { visited: u64, files: Vec<str>, has_document: bool }
+
+/// Whether the folders hold one `document.json` per design or plain JSON files.
+fn pick_pattern(left: str, right: str) -> str needs { std.sys.Fs, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let w = Walk { visited: 0, files: [], has_document: false }
+    let here = kit.paths.working_folder()?
+    for folder in [left.clone(), right.clone()] {
+        let found = kit.presets.within(folder, here)?
+        if !kit.paths.is_folder(found) { fail kit.paths.failed("NotADirectoryError", found) }
+        w.walk(found)?
+    }
+    if !w.has_document { return "*.json" }
+    let total: u64 = 0
+    for file in w.files {
+        let found = kit.presets.within(file, here)?
+        if kit.paths.status(found) is .Some(info) {
+            if info.kind != .File { fail kit.paths.failed("FileNotFoundError", found) }
+            total += info.len
+        } else { fail kit.paths.failed("FileNotFoundError", "[Errno 2] No such file or directory: ${kit.pytext.repr_printable(found)}") }
+        if total > 33554432 || !is_sidecar(found)? { fail value_error("Comparison JSON layouts are mixed; supply --pattern explicitly") }
+    }
+    "document.json"
+}
+
+fn Walk.walk(mut w: Walk, folder: str) needs { std.sys.Fs } fails { kit.doc.Stop } {
+    let waiting: Vec<str> = [folder.clone()]
+    while waiting.try_pop() is .Some(at) {
+        // Python skips folders that it cannot list.
+        let entries = std.sys.Fs.list(at) catch {
+            e => {
+                if e.kind == .Denied { continue }
+                fail kit.doc.Stop.Unported { why: "a folder that cannot be listed" }
+            }
+        }
+        w.visited += entries.len() + 1
+        if w.visited > 100000 { fail value_error("Comparison folders exceed the discovery budget") }
+        let folders: Vec<str> = []
+        let files: Vec<str> = []
+        for e in entries {
+            let path = if at == "/" { "/${e.name}" } else { "${at}/${e.name}" }
+            if kit.paths.is_folder(path) { if e.kind != .Symlink { folders.push(path) } }
+            else {
+                if e.name == "document.json" { w.has_document = true }
+                else if kit.pytext.fold_ascii_key(e.name).ends_with(".json") { files.push(path) }
+            }
+        }
+        files.sort_by(|a, b| a.cmp(b))
+        folders.sort_by(|a, b| b.cmp(a))
+        for path in files { w.files.push(path.clone()) }
+        for path in folders { waiting.push(path.clone()) }
+    }
+}
+
+/// Whether a file is a small receipt or summary without a type, which a comparison may skip.
+fn is_sidecar(path: str) -> bool needs { std.sys.Fs, kit.paths.Files, std.os.Libc } fails { kit.doc.Stop } {
+    let name = kit.paths.leaf(path)
+    if name != "receipt.json" && name != "summary.json" { return false }
+    let data = kit.paths.read(path)?
+    if data.len() > 1048576 { return false }
+    if data.contains(0) || (data.len() > 0 && data[0] >= 128) { fail kit.doc.Stop.Unported { why: "a receipt that is not plain UTF-8" } }
+    std.bytes.validate_utf8(data) catch { _ => return false }
+    let has_type: Option<bool> = kit.model.has_root_key(data, "$$type") catch { stop => {
+        match move stop {
+            .Failed { kind, message } => {
+                if kind == "JSONDecodeError" { return false }
+                fail kit.doc.Stop.Failed { kind, message }
+            }
+            other => fail move other,
+        }
+    } }
+    if has_type is .Some(found) { !found } else { false }
+}
+
+fn with_first(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    for item in rest { out.push(item.clone()) }
+    move out
+}

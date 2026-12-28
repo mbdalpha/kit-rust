@@ -50,12 +50,13 @@ pub fn read(reader: Reader, path: str, move data: Vec<u8>, options: kit.doc.Read
         }
         .FreeCad => kit.freecad.read(path, move data, options)?,
         .Fusion => kit.fusion.read(path, move data, options)?,
-        .Json => kit.jsondoc.read(path, move data, options)?,
+        // Interchange JSON is read as a `kit.model.Model`, which callers ask `kit.jsondoc` for.
+        .Json => fail kit.cfv.unported("interchange JSON files here"),
         .Solidworks => kit.solidworks.read(path, move data, options)?,
     }
 }
 
-fn unknown(move stop: kit.doc.Stop) -> kit.doc.Stop {
+pub fn unknown(move stop: kit.doc.Stop) -> kit.doc.Stop {
     match move stop {
         .Unported { why } => kit.doc.Stop.Unported { why },
         _ => no_reader(),

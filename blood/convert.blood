@@ -1,0 +1,89 @@
+namespace kit.convert
+
+/// What `kit convert` was asked for. Paths have their home folder filled in, except the receipt's.
+pub struct Request {
+    source: str
+    target: str
+    from: Option<str>
+    to: Option<str>
+    configuration: Option<str>
+    overwrite: bool
+    receipt: Option<str>
+}
+
+const INSPECT: str = " records are not conversion-ready; use kit decode or kit research for inspection"
+const RECEIPT_LIMIT: u64 = 1048576
+
+fn value_error(message: str) -> kit.doc.Stop { kit.paths.failed("ValueError", message) }
+
+fn not_ready(records: str) -> kit.doc.Stop { value_error("${records}${INSPECT}") }
+
+/// The format that a destination's extension asks for.
+fn format_of(target: str) -> str fails { kit.doc.Stop } {
+    let suffix = kit.pytext.fold_ascii_key(kit.paths.suffix(target))
+    for f in kit.formats.registry() {
+        for extension in f.write_extensions { if kit.pytext.fold_ascii_key(extension) == suffix { return f.id.clone() } }
+    }
+    fail value_error("no writer supports the destination suffix; use --to FORMAT")
+}
+
+fn writer_of(name: str) -> str fails { kit.doc.Stop } {
+    let key = kit.pytext.fold_ascii_key(name)
+    for f in kit.formats.registry() {
+        if f.id == key { return f.id.clone() }
+        for alias in f.write_aliases { if alias == key { return f.id.clone() } }
+    }
+    fail kit.paths.failed("AdapterNotFoundError", "no writer registered for ${name}")
+}
+
+fn given(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { if text != "" { return .Some(text.clone()) } }
+    .None
+}
+
+/// Reads a source as `kit decode` does and returns it as a model, whichever reader it comes from.
+fn open(r: Request) -> kit.model.Model needs { std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let report = kit.decode.neutral(kit.decode.Request {
+        source: r.source.clone(), target: .None, format: r.from.clone(), configuration: r.configuration.clone(),
+        layer: "neutral", partial: false, stream: .None, overwrite: false,
+    })?
+    match move report {
+        .Model { model, .. } => move model,
+        .Document { doc, .. } => {
+            let m = kit.model.load(kit.doc.json_bytes(doc)?)?
+            m.is_derived = true
+            move m
+        }
+        .Text { .. } => fail value_error("a report that is no document"),
+    }
+}
+
+/// Does everything that `kit convert` does before a writer runs, and refuses where Python Kit does.
+pub fn run(r: Request) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    kit.decode.check_paths(r.source, .Some(r.target.clone()))?
+    let wanted = r.to.clone() ?? format_of(r.target)?
+    if given(r.from) is .Some(name) {
+        if kit.readers.named(name).is_none() { fail kit.paths.failed("AdapterNotFoundError", "no reader registered for ${name}") }
+    }
+    let m = open(r)?
+    let writer = writer_of(wanted)?
+    m.check_portable(writer == "solidworks.sldprt")?
+    check_receipt(r, writer)?
+    m.check_write(writer, kit.pytext.fold_ascii_key(kit.paths.suffix(r.target)))?
+    let final = kit.paths.real(r.target)?
+    if !r.overwrite && kit.paths.status(final).is_some() { fail kit.paths.failed("FileExistsError", final) }
+    fail kit.doc.Stop.Unported { why: "to ${writer}" }
+}
+
+/// Reads the measurement receipt, which Python parses before the writer starts.
+fn check_receipt(r: Request, writer: str) needs { std.sys.Env, std.sys.Fs, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    if r.receipt is .Some(name) {
+        if writer != "solidworks.sldprt" && writer != "fusion.f3d" { fail value_error("native measurement requires a SOLIDWORKS or Fusion part writer") }
+        let path = kit.paths.expand(name)?
+        if kit.paths.real(path)? == kit.paths.real(r.target)? { fail value_error("native measurement and output must use separate paths") }
+        let data = kit.paths.read(path)?
+        if data.len() > RECEIPT_LIMIT { fail value_error("native measurement receipt exceeds the CLI input limit") }
+        if std.bytes.find_byte(data, 0, data.len(), 0) < data.len() || (data.len() > 0 && data[0] >= 128) { fail kit.doc.Stop.Unported { why: "with a receipt that is not plain UTF-8" } }
+        let _ = kit.model.has_root_key(kit.model.read_text(move data)?, "schema")?
+    }
+}
