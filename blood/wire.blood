@@ -287,7 +287,7 @@ fn Pen.node(mut p: Pen, node: Node, data: [u8], depth: u64) needs { Sink } fails
     }
 }
 
-fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+pub fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
     let at = out.len()
     let size = std.enc.base64_encoded_len(data.len(), .Standard)
     out.resize(at + size, 0)
