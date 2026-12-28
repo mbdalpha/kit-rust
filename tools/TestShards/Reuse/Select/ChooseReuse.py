@@ -23,7 +23,7 @@ KGuardReason = (
 # the shard matrix needs one real run so a complete match still proves the test environment works
 def KeepCanary(Choice: ReuseChoice) -> ReuseChoice:
     Sizes = Counter(TestId.split("::", 1)[0] for TestId in Choice.Outcomes)
-    Canary = min(Sizes, key=lambda ModKey: (Sizes[ModKey], ModKey))
+    _, Canary = min((Count, ModKey) for ModKey, Count in Sizes.items())
     Outcomes = {
         TestId: Outcome
         for TestId, Outcome in Choice.Outcomes.items()
@@ -33,7 +33,10 @@ def KeepCanary(Choice: ReuseChoice) -> ReuseChoice:
         ModKey: Entry for ModKey, Entry in Choice.Entries.items() if ModKey != Canary
     }
     return ReuseChoice(
-        Choice.Run, Outcomes, Entries, "the only collected module checks the environment"
+        Choice.Run,
+        Outcomes,
+        Entries,
+        "the only collected module checks the environment",
     )
 
 

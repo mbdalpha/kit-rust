@@ -11,8 +11,8 @@ def ReadLog(LogPath: FilePath) -> ChildLog:
     Lines = LogPath.read_text(encoding="utf-8").splitlines()
     Groups: dict[str, list[str]] = {}
     for LineText in Lines:
-        Kind, Text = JsonLib.loads(LineText)
-        Groups.setdefault(Kind, []).append(Text)
+        KindText, ValueText = JsonLib.loads(LineText)
+        Groups.setdefault(KindText, []).append(ValueText)
     Header = JsonLib.loads(Groups["H"][0])
     return ChildLog(
         int(Header["Pid"]),

@@ -16,7 +16,9 @@ def CollectModule(Collector: Pytest.Collector) -> Generator[None, object, object
     if State is None or not isinstance(Collector, Pytest.Module):
         return (yield)
     Previous = State.Current
-    EnterModuleMut(State, LocateFile(State.RootText, OsLib.path.abspath(Collector.path)))
+    EnterModuleMut(
+        State, LocateFile(State.RootText, OsLib.path.abspath(Collector.path))
+    )
     try:
         return (yield)
     finally:

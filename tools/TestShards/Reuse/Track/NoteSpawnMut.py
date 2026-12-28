@@ -14,11 +14,7 @@ def NoteSpawnMut(
         return
     Opener, _ = FindOpener(State.RootText)
     Record = ContextMut(State)
-    if (
-        Record is not None
-        and EventName != "os.fork"
-        and IsTracked(EventName, ArgList)
-    ):
+    if Record is not None and EventName != "os.fork" and IsTracked(EventName, ArgList):
         Record.Spawns += 1
         if Opener is not None:
             Record.Openers.add(Opener)

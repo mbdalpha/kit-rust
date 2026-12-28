@@ -12,14 +12,14 @@ from tools.TestShards.Reuse.Track.TrackState import TrackState
 
 
 # every started process must be matched because one silent child could hide any dependency
-def HasSilentChild(Logs: list[ChildLog], Module: str, Spawns: int) -> bool:
+def HasSilentChild(LogList: list[ChildLog], Module: str, Spawns: int) -> bool:
     Pending = [(OsLib.getpid(), Spawns)]
     Reached: set[int] = set()
     while Pending:
         Parent, Expected = Pending.pop()
         Children = [
             LogInfo
-            for LogInfo in Logs
+            for LogInfo in LogList
             if LogInfo.Parent == Parent and LogInfo.Pid not in Reached
         ]
         if len({LogInfo.Pid for LogInfo in Children if not LogInfo.Helper}) < Expected:
@@ -32,12 +32,12 @@ def HasSilentChild(Logs: list[ChildLog], Module: str, Spawns: int) -> bool:
         or LogInfo.Pid not in Reached
         or LogInfo.Python != Platform.python_version()
         or IsRunning(LogInfo.Pid)
-        for LogInfo in Logs
+        for LogInfo in LogList
     )
 
 
 # child reads join their module and the helper that started them so cached helper results stay covered
-def MergeChildrenMut(State: TrackState) -> None:
+def MergeKidsMut(State: TrackState) -> None:
     ByModule: dict[str, list[ChildLog]] = {}
     for LogPath in sorted(FilePath(State.ChildDir).glob("Child-*.log")):
         try:
@@ -47,12 +47,12 @@ def MergeChildrenMut(State: TrackState) -> None:
             continue
         ByModule.setdefault(LogInfo.Module, []).append(LogInfo)
     for ModKey, Record in State.Modules.items():
-        Logs = ByModule.get(ModKey, [])
-        Files = {PathText for LogInfo in Logs for PathText in LogInfo.Files}
-        Folders = {PathText for LogInfo in Logs for PathText in LogInfo.Folders}
+        LogList = ByModule.get(ModKey, [])
+        Files = {PathText for LogInfo in LogList for PathText in LogInfo.Files}
+        Folders = {PathText for LogInfo in LogList for PathText in LogInfo.Folders}
         Record.Files.update(Files)
         Record.Folders.update(Folders)
-        IsSilent = HasSilentChild(Logs, ModKey, Record.Spawns)
+        IsSilent = HasSilentChild(LogList, ModKey, Record.Spawns)
         Record.Opaque = Record.Opaque or IsSilent
         for Opener in Record.Openers:
             State.Links.setdefault(Opener, set()).update(Files - {Opener})

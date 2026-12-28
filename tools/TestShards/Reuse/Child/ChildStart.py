@@ -28,13 +28,17 @@ KSpawnEvents = frozenset(
 )
 
 
-# one recorder per process keeps each line durable even when the process is killed
-class ChildRecorder:
+# one log per process keeps each line durable even when the process is killed
+class ChildLogFile:
+
     # the header names the parent so the session can prove that no started process stayed silent
     def __init__(self, OutDir: str, RootText: str, CopyText: str) -> None:
         self.OutDir = OutDir
-        self.Roots = [Root + OsLib.sep for Root in (CopyText, RootText) if Root]
+        self.Roots = [
+            FolderText + OsLib.sep for FolderText in (CopyText, RootText) if FolderText
+        ]
         self.Seen: set[str] = set()
+        self.Folders: dict[str, str] = {}
         self.Handle = -1
         self.OpenRaw: Callable[..., int] = OsLib.open
         self.StartLog()
@@ -50,30 +54,78 @@ class ChildRecorder:
             "Parent": OsLib.getppid(),
             "Module": OsLib.environ.get("KIT_TRACK_MODULE", ""),
             "Python": System.version.split()[0],
-            "Helper": any("multiprocessing" in Word for Word in System.orig_argv),
+            "Helper": any(
+                "multiprocessing" in WordText for WordText in System.orig_argv
+            ),
         }
         self.WriteLine("H", DumpJson(Header))
 
     # single append writes stay whole when several threads record at once
-    def WriteLine(self, Kind: str, Text: str) -> None:
-        if Kind in "FD":
-            if Kind + Text in self.Seen:
+    def WriteLine(self, KindText: str, Text: str) -> None:
+        if KindText in "FD":
+            if KindText + Text in self.Seen:
                 return
-            self.Seen.add(Kind + Text)
-        _ = OsLib.write(self.Handle, (DumpJson([Kind, Text]) + "\n").encode())
+            self.Seen.add(KindText + Text)
+        _ = OsLib.write(self.Handle, (DumpJson([KindText, Text]) + "\n").encode())
+
+
+# compiled reads name their source because only the source belongs to the revision
+def NameSource(RelText: str) -> str:
+    Folder, _, NameText = RelText.rpartition("/")
+    if NameText == KCacheFolder:
+        return Folder
+    if Folder.rpartition("/")[2] != KCacheFolder:
+        return RelText
+    return f"{Folder[: -len(KCacheFolder)]}{NameText.split('.')[0]}.py"
+
+
+# only repository files belong to the revision so every other path is dropped here
+def TrimRoot(RealText: str, Roots: list[str]) -> str | None:
+    for RootText in Roots:
+        if RealText + OsLib.sep == RootText:
+            return ""
+        if RealText.startswith(RootText):
+            Parts = RealText[len(RootText) :].split(OsLib.sep)
+            return None if KSkippedParts.intersection(Parts) else "/".join(Parts)
+    return None
+
+
+# path handling stays apart from the log because the session checks paths in its own way
+class PathRecorder(ChildLogFile):
 
     # paths outside the checkout are not part of the candidate revision
     def Locate(self, FullText: str) -> str | None:
-        RealText = OsLib.path.realpath(FullText)
-        for RootText in self.Roots:
-            if RealText + OsLib.sep == RootText:
-                return ""
-            if RealText.startswith(RootText):
-                Parts = RealText[len(RootText) :].split(OsLib.sep)
-                return None if KSkippedParts.intersection(Parts) else "/".join(Parts)
-        return None
+        Folder, NameText = OsLib.path.split(FullText)
+        if Folder not in self.Folders:
+            self.Folders[Folder] = OsLib.path.realpath(Folder)
+        RealText = OsLib.path.join(self.Folders[Folder], NameText)
+        if OsLib.path.islink(RealText):
+            RealText = OsLib.path.realpath(RealText)
+        return TrimRoot(RealText, self.Roots)
 
-    # reads and listings become dependencies while unexplained starts make the module opaque
+    # directory handles resolve through the kernel because the audit event only carries the relative name
+    def NotePath(self, PathValue: object, KindText: str) -> None:
+        if isinstance(PathValue, int):
+            if KindText == "F":
+                return
+            PathValue = OsLib.readlink(f"/proc/self/fd/{PathValue}")
+        if not isinstance(PathValue, (str, bytes, OsLib.PathLike)):
+            return
+        PathText = OsLib.fsdecode(PathValue)
+        RelText = self.Locate(OsLib.path.abspath(PathText))
+        if RelText is None or (KindText == "F" and not RelText):
+            return
+        if KindText == "F" and OsLib.path.isdir(PathText):
+            KindText = "D"
+        SourceText = NameSource(RelText)
+        if KindText == "F" or SourceText == RelText:
+            self.WriteLine(KindText, SourceText)
+
+
+# event handling is separate because only started programs judge their own children
+class ChildRecorder(PathRecorder):
+
+    # every other start must make the module opaque because its reads stay unknown
     def Note(self, EventName: str, ArgList: tuple[object, ...]) -> None:
         if EventName == "open":
             if IsReading(ArgList[1], ArgList[2]):
@@ -85,35 +137,14 @@ class ChildRecorder:
         elif EventName in KSpawnEvents and not IsNested(EventName):
             self.WriteLine("S" if IsTracked(EventName, ArgList) else "X", EventName)
 
-    # directory handles resolve through the kernel because the audit event only carries the relative name
-    def NotePath(self, PathValue: object, Kind: str) -> None:
-        if isinstance(PathValue, int):
-            if Kind == "F":
-                return
-            PathValue = OsLib.readlink(f"/proc/self/fd/{PathValue}")
-        if not isinstance(PathValue, (str, bytes, OsLib.PathLike)):
-            return
-        PathText = OsLib.fsdecode(PathValue)
-        RelText = self.Locate(OsLib.path.abspath(PathText))
-        if RelText is None or (Kind == "F" and not RelText):
-            return
-        Folder, _, NameText = RelText.rpartition("/")
-        if Kind == "F" and Folder.rpartition("/")[2] == KCacheFolder:
-            RelText = f"{Folder[: -len(KCacheFolder)]}{NameText.split('.')[0]}.py"
-        elif Kind == "D" and RelText.rpartition("/")[2] == KCacheFolder:
-            return
-        elif Kind == "F" and OsLib.path.isdir(PathText):
-            Kind = "D"
-        self.WriteLine(Kind, RelText)
-
 
 # write only opens cannot carry information into the process
 def IsReading(ModeValue: object, FlagValue: object) -> bool:
     if isinstance(ModeValue, str):
         return "r" in ModeValue or "+" in ModeValue
     if isinstance(FlagValue, int):
-        Mask = OsLib.O_RDONLY | OsLib.O_WRONLY | OsLib.O_RDWR
-        return FlagValue & Mask != OsLib.O_WRONLY
+        ModeMask = OsLib.O_RDONLY | OsLib.O_WRONLY | OsLib.O_RDWR
+        return FlagValue & ModeMask != OsLib.O_WRONLY
     return True
 
 
@@ -149,28 +180,38 @@ def IsTracked(EventName: str, ArgList: tuple[object, ...]) -> bool:
 
 
 # relative opens need the directory behind their handle because the audit event omits it
-def WrapOpen(Recorder: ChildRecorder) -> Callable[..., int]:
+def WrapOpen(
+    OpenRaw: Callable[..., int],
+    NotePath: Callable[[object, str], None],
+    WriteLine: Callable[[str, str], None],
+) -> Callable[..., int]:
+
     # the original call keeps every argument so tracked programs behave exactly as before
-    def OpenTracked(path: object, flags: int, *Rest: int, **Named: int | None) -> int:
-        Handle = Named.get("dir_fd")
+    def OpenTracked(*ArgList: object, **NamedArgs: object) -> int:
+        Handle = NamedArgs.get("dir_fd")
         if Handle is None:
-            return Recorder.OpenRaw(path, flags, *Rest, **Named)
+            return OpenRaw(*ArgList, **NamedArgs)
         try:
-            Base = OsLib.readlink(f"/proc/self/fd/{Handle}")
-            if IsReading(None, flags):
-                Recorder.NotePath(OsLib.path.join(Base, OsLib.fsdecode(path)), "F")  # type: ignore[arg-type]
-        except (OSError, TypeError, ValueError):
-            Recorder.WriteLine("X", "opened a path behind an unknown directory handle")
+            BaseText = OsLib.readlink(f"/proc/self/fd/{Handle}")
+            PathValue = NamedArgs["path"] if "path" in NamedArgs else ArgList[0]
+            FlagValue = NamedArgs["flags"] if "flags" in NamedArgs else ArgList[1]
+            if IsReading(None, FlagValue) and isinstance(PathValue, (str, bytes)):
+                PathText = OsLib.path.join(BaseText, OsLib.fsdecode(PathValue))
+                NotePath(PathText, "F")
+            elif not isinstance(PathValue, (str, bytes)):
+                WriteLine("X", "opened an unusual path behind a handle")
+        except (OSError, IndexError, TypeError, ValueError):
+            WriteLine("X", "opened a path behind an unknown directory handle")
         KQuiet.add(GetThread())
         try:
-            return Recorder.OpenRaw(path, flags, *Rest, **Named)
+            return OpenRaw(*ArgList, **NamedArgs)
         finally:
             KQuiet.discard(GetThread())
 
     return OpenTracked
 
 
-# thread identity keeps one handled open from hiding a different thread's read
+# thread identity keeps one handled open from hiding a read in a different thread
 def GetThread() -> int:
     from _thread import get_ident as GetIdent
 
@@ -201,7 +242,8 @@ def StartChild() -> None:
         except Exception as ErrorInfo:
             Recorder.WriteLine("X", f"failed to record {EventName}: {ErrorInfo}")
 
-    setattr(OsLib, "open", WrapOpen(Recorder))
+    OpenCall = WrapOpen(Recorder.OpenRaw, Recorder.NotePath, Recorder.WriteLine)
+    setattr(OsLib, "open", OpenCall)
     OsLib.register_at_fork(after_in_child=Recorder.StartLog)
     System.addaudithook(HandleAudit)
 
