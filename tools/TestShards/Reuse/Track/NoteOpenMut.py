@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os as OsLib
 
+from tools.TestShards.Reuse.Child.ChildStart import ReadPath
 from tools.TestShards.Reuse.Track.AuditPath import AuditPath
 from tools.TestShards.Reuse.Track.ContextMut import ContextMut
 from tools.TestShards.Reuse.Track.FindOpener import FindOpener
@@ -12,9 +13,8 @@ from tools.TestShards.Reuse.Track.TrackState import TrackState
 
 # a directory handle exposes entry names rather than file content so it needs the folder rule
 def IsFolder(PathValue: object) -> bool:
-    return isinstance(PathValue, (str, bytes, OsLib.PathLike)) and OsLib.path.isdir(
-        PathValue
-    )
+    PathText = ReadPath(PathValue)
+    return PathText is not None and OsLib.path.isdir(PathText)
 
 
 # the note open contract needs a shared interpretation so dependency changes cannot revive stale passing results

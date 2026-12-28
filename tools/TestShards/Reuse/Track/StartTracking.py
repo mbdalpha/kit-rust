@@ -31,7 +31,7 @@ def StartTracking(EarlyConfig: Pytest.Config) -> None:
     KActiveTrackers["State"] = State
     State.ChildDir = MakeTempDir(prefix="KitTrack")
     Notes = OpenNotes(State)
-    OpenCall = WrapOpen(Notes.OpenRaw, Notes.NotePath, Notes.WriteLine)
+    OpenCall = WrapOpen(OsLib.open, Notes.NotePath, Notes.WriteLine)
     setattr(OsLib, "open", OpenCall)
     setattr(Builtins, "__import__", BuildImport(State, State.ImportFunc))
     setattr(ImportLib, "import_module", BuildModule(State, State.ModuleFunc))

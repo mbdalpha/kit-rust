@@ -4,6 +4,7 @@ import os as OsLib
 import sys as System
 from collections.abc import Callable
 from json import dumps as DumpJson
+from types import FrameType
 
 # interpreter caches name their source so a compiled read still records the file that decides its content
 KCacheFolder = "__pycache__"
@@ -33,6 +34,7 @@ class ChildLogFile:
 
     # the header names the parent so the session can prove that no started process stayed silent
     def __init__(self, OutDir: str, RootText: str, CopyText: str) -> None:
+        super().__init__()
         self.OutDir = OutDir
         self.Roots = [
             FolderText + OsLib.sep for FolderText in (CopyText, RootText) if FolderText
@@ -40,7 +42,6 @@ class ChildLogFile:
         self.Seen: set[str] = set()
         self.Folders: dict[str, str] = {}
         self.Handle = -1
-        self.OpenRaw: Callable[..., int] = OsLib.open
         self.StartLog()
 
     # a forked copy needs its own log because it has its own parent and its own children
@@ -48,7 +49,7 @@ class ChildLogFile:
         self.Seen = set()
         NameText = f"Child-{OsLib.getpid()}-{OsLib.urandom(6).hex()}.log"
         Flags = OsLib.O_WRONLY | OsLib.O_CREAT | OsLib.O_EXCL | OsLib.O_APPEND
-        self.Handle = self.OpenRaw(OsLib.path.join(self.OutDir, NameText), Flags, 0o600)
+        self.Handle = OsLib.open(OsLib.path.join(self.OutDir, NameText), Flags, 0o600)
         Header = {
             "Pid": OsLib.getpid(),
             "Parent": OsLib.getppid(),
@@ -67,6 +68,13 @@ class ChildLogFile:
                 return
             self.Seen.add(KindText + Text)
         _ = OsLib.write(self.Handle, (DumpJson([KindText, Text]) + "\n").encode())
+
+
+# path objects convert themselves because audit events keep the value that the caller passed
+def ReadPath(PathValue: object) -> str | None:
+    Convert: object = getattr(PathValue, "__fspath__", None)
+    PlainValue = Convert() if callable(Convert) else PathValue
+    return OsLib.fsdecode(PlainValue) if isinstance(PlainValue, (str, bytes)) else None
 
 
 # compiled reads name their source because only the source belongs to the revision
@@ -109,9 +117,9 @@ class PathRecorder(ChildLogFile):
             if KindText == "F":
                 return
             PathValue = OsLib.readlink(f"/proc/self/fd/{PathValue}")
-        if not isinstance(PathValue, (str, bytes, OsLib.PathLike)):
+        PathText = ReadPath(PathValue)
+        if PathText is None:
             return
-        PathText = OsLib.fsdecode(PathValue)
         RelText = self.Locate(OsLib.path.abspath(PathText))
         if RelText is None or (KindText == "F" and not RelText):
             return
@@ -152,15 +160,28 @@ def IsReading(ModeValue: object, FlagValue: object) -> bool:
 def IsNested(EventName: str) -> bool:
     if EventName != "os.posix_spawn":
         return False
-    FrameInfo = System._getframe()  # pyright: ignore[reportPrivateUsage]
-    Walker = FrameInfo.f_back
-    for _ in range(6):
-        if Walker is None:
+    GetFrame: object = getattr(System, "_getframe", None)
+    Walker = GetFrame() if callable(GetFrame) else None
+    for _ in range(7):
+        if not isinstance(Walker, FrameType):
             return False
         if Walker.f_globals.get("__name__") == "subprocess":
             return True
         Walker = Walker.f_back
     return False
+
+
+# commands may arrive as one text or as a list so only lists are taken apart
+def IsWordList(Words: object) -> bool:
+    return isinstance(Words, (list, tuple))
+
+
+# a missing executable means the first command word names the program
+def FindProgram(Program: object, Words: object) -> object:
+    if Program is not None:
+        return Program
+    TakeWord: object = getattr(Words, "__getitem__", None)
+    return TakeWord(0) if IsWordList(Words) and callable(TakeWord) else Words
 
 
 # only programs beside this interpreter load the start hook and can therefore check in
@@ -169,25 +190,22 @@ def IsTracked(EventName: str, ArgList: tuple[object, ...]) -> bool:
         return True
     if EventName != "subprocess.Popen":
         return False
-    Program = ArgList[0]
-    if Program is None:
-        Words = ArgList[1]
-        Program = Words[0] if isinstance(Words, (list, tuple)) and Words else Words
-    if not isinstance(Program, (str, bytes, OsLib.PathLike)):
-        return False
+    PathText = ReadPath(FindProgram(ArgList[0], ArgList[1]))
     Folder = OsLib.path.dirname(System.executable)
-    return bool(Folder) and OsLib.path.dirname(OsLib.fsdecode(Program)) == Folder
+    return bool(Folder and PathText) and OsLib.path.dirname(PathText or "") == Folder
 
 
 # relative opens need the directory behind their handle because the audit event omits it
 def WrapOpen(
-    OpenRaw: Callable[..., int],
+    OpenRaw: object,
     NotePath: Callable[[object, str], None],
     WriteLine: Callable[[str, str], None],
-) -> Callable[..., int]:
+) -> object:
+    if not callable(OpenRaw):
+        raise TypeError("the system open call is not callable")
 
     # the original call keeps every argument so tracked programs behave exactly as before
-    def OpenTracked(*ArgList: object, **NamedArgs: object) -> int:
+    def OpenTracked(*ArgList: object, **NamedArgs: object) -> object:
         Handle = NamedArgs.get("dir_fd")
         if Handle is None:
             return OpenRaw(*ArgList, **NamedArgs)
@@ -242,7 +260,7 @@ def StartChild() -> None:
         except Exception as ErrorInfo:
             Recorder.WriteLine("X", f"failed to record {EventName}: {ErrorInfo}")
 
-    OpenCall = WrapOpen(Recorder.OpenRaw, Recorder.NotePath, Recorder.WriteLine)
+    OpenCall = WrapOpen(OsLib.open, Recorder.NotePath, Recorder.WriteLine)
     setattr(OsLib, "open", OpenCall)
     OsLib.register_at_fork(after_in_child=Recorder.StartLog)
     System.addaudithook(HandleAudit)

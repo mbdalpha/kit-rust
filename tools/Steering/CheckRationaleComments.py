@@ -97,6 +97,12 @@ def CollectAll(RootPath: FilePath, RepoPaths: Iterable[FilePath]) -> list[Findin
 # command orchestration gives local and continuous integration runs identical exit semantics
 def MainRun(ArgList: list[str] | None = None) -> int:
     ParserInfo = BuildParser()
+    _ = ParserInfo.add_argument(
+        "PathValues",
+        metavar="PATH",
+        nargs="*",
+        help="tracked files to check instead of the full tree",
+    )
     ArgsInfo = ParserInfo.parse_args(ArgList)
     if (ArgsInfo.BaseRef is None) != (ArgsInfo.HeadRef is None):
         ParserInfo.error("--base and --head must be provided together")
@@ -104,9 +110,10 @@ def MainRun(ArgList: list[str] | None = None) -> int:
     try:
         if ArgsInfo.BaseRef is None:
             TrackedData = RunGitCommand(RootPath, ["ls-files", "-z", "--", "*.py"])
-            TargetPaths = SelectPaths(ParseGitPaths(TrackedData))
+            TrackedPaths = ParseGitPaths(TrackedData)
+            TargetPaths = SelectPaths(ArgsInfo.PathValues or TrackedPaths)
             FindingList = CollectFull(RootPath, TargetPaths)
-            ModeText = "full tree"
+            ModeText = "selected file" if ArgsInfo.PathValues else "full tree"
         else:
             ChangedPaths = LoadChanged(RootPath, ArgsInfo.BaseRef, ArgsInfo.HeadRef)
             TargetPaths = SelectPaths(ChangedPaths)

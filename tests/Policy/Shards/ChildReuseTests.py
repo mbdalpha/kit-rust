@@ -4,6 +4,7 @@ import sysconfig as SysConfig
 from json import loads as LoadJson
 from os import environ as KEnvironment
 from pathlib import Path as FilePath
+from typing import cast as CastValue
 
 from pytest import mark as TestMark
 
@@ -133,7 +134,7 @@ def ReadNames(
 ) -> list[str]:
     Members = Modules[ModKey][Section]
     assert isinstance(Members, dict)
-    return [str(NameText) for NameText in Members]
+    return list(CastValue(dict[str, object], Members))
 
 
 # an environment without the start hook must keep the former rule for every process
