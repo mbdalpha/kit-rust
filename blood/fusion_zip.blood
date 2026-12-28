@@ -1,0 +1,312 @@
+namespace kit.fusion
+
+/// The input ceiling Python Kit applies to a design archive.
+pub const ARCHIVE_LIMIT: u64 = 134217728
+const CENTRAL_LIMIT: u64 = 4194304
+const MEMBER_LIMIT: u64 = 67108864
+/// The longest comment, the end record and an optional ZIP64 locator.
+const FOOTER_WINDOW: u64 = 65577
+
+pub const DESIGN_PREFIX: str = "FusionAssetName[Active]/FusionDesignSegmentType1/"
+
+/// Code points of the bytes 128 to 255 in code page 437, which old ZIP names use.
+const CP437: [u32; 128] = [0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7, 0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5, 0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9, 0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192, 0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba, 0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb, 0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510, 0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f, 0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b, 0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580, 0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4, 0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229, 0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248, 0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0]
+
+pub struct Member {
+    name: str
+    /// The name as the archive spells it, before cutting at a zero byte.
+    stored_name: str
+    flags: u64
+    method: u64
+    crc: u32
+    packed: u64
+    size: u64
+    header: u64
+    /// Where the next local header, or the central directory, starts.
+    limit: u64
+}
+
+pub fn Member.is_folder(m: Member) -> bool { m.name.ends_with("/") }
+
+/// The table of contents of one ZIP file. `by_name` is filled by `check_members`.
+pub struct Archive { members: Vec<Member>, by_name: Map<str, u64>, directory: u64 }
+
+/// A failure under the Python class that would carry it.
+pub fn raised(kind: str, message: str) -> kit.doc.Stop { kit.doc.Stop.Failed { kind: kind.clone(), message: message.clone() } }
+pub fn value_error(message: str) -> kit.doc.Stop { raised("ValueError", message) }
+
+/// Whether `stop` is an exception of the Python class `kind`. Subclasses count for the classes used here.
+pub fn is_raised(stop: kit.doc.Stop, kind: str) -> bool {
+    match stop {
+        .Failed { kind: found, .. } => found.eq(kind) || (kind.eq("ValueError") && found.eq("UnicodeDecodeError")) || (kind.eq("RuntimeError") && found.eq("NotImplementedError")),
+        _ => false,
+    }
+}
+
+fn le16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+fn le32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+fn le64(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at) }
+
+fn matches(d: [u8], at: u64, mark: [u8]) -> bool {
+    at + mark.len() <= d.len() && std.bytes.eq(d[at..at + mark.len()], mark)
+}
+
+fn decode_name(d: [u8], flags: u64) -> str fails { kit.doc.Stop } {
+    if flags & 0x800 != 0 { return decode_utf8(d)? }
+    let name = ""
+    for b in d { std.text.push_scalar(mut name, if b < 128 { b.to_u32() } else { CP437[b.to_u64() - 128] }) }
+    move name
+}
+
+fn cut_at_zero(name: str) -> str {
+    let bytes: [u8] = name
+    name[0..std.bytes.find_byte(bytes, 0, bytes.len(), 0)].clone()
+}
+
+struct Tail { count: u64, start: u64, shift: u64 }
+
+/// Accepts only a single-disk end record and walks the raw directory headers, as Python Kit does
+/// before it lets the standard library read them.
+fn check_tail(d: [u8]) -> Tail fails { kit.doc.Stop } {
+    let total = d.len()
+    if total < 22 || total > ARCHIVE_LIMIT { fail value_error("Fusion ZIP size is outside the supported range") }
+    let floor = total - std.num.min(total, FOOTER_WINDOW)
+    let k = total - 3
+    while k > floor && !matches(d, k - 1, b"PK\x05\x06") { k -= 1 }
+    if k == floor || k + 21 > total { fail value_error("Missing Fusion ZIP central directory footer") }
+    let at = k - 1
+    let count = le16(d, at + 10)
+    let size = le32(d, at + 12)
+    let offset = le32(d, at + 16)
+    if le32(d, at + 4) != 0 || count == 0 || le16(d, at + 8) != count || count > 4096 || size < 46 * count
+        || size > CENTRAL_LIMIT || offset + size > at || at + 22 + le16(d, at + 20) != total
+        || (at >= floor + 20 && matches(d, at - 20, b"PK\x06\x07")) {
+        fail value_error("Unsupported Fusion ZIP central directory bounds")
+    }
+    let start = at - size
+    let here = start
+    for _ in 0..count {
+        if here + 46 > at || !matches(d, here, b"PK\x01\x02") { fail value_error("Invalid Fusion ZIP central directory entry") }
+        here += 46 + le16(d, here + 28) + le16(d, here + 30) + le16(d, here + 32)
+    }
+    if here != at { fail value_error("Fusion ZIP central directory entry count disagrees") }
+    Tail { count, start, shift: start - offset }
+}
+
+/// Applies the ZIP64 sizes and the Unicode name that an entry's extra field may carry.
+fn apply_extra(extra: [u8], name_crc: u32, mut m: Member) fails { kit.doc.Stop } {
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let kind = le16(extra, at)
+        let size = le16(extra, at + 2)
+        if at + 4 + size > extra.len() { fail raised("BadZipFile", "Corrupt extra field") }
+        let body = extra[at + 4..at + 4 + size]
+        if kind == 1 {
+            let k: u64 = 0
+            if m.size == 0xffff_ffff || m.size == std.u64.MAX { m.size = wide(body, mut k)? }
+            if m.packed == 0xffff_ffff { m.packed = wide(body, mut k)? }
+            if m.header == 0xffff_ffff { m.header = wide(body, mut k)? }
+        } else if kind == 0x7075 {
+            if body.len() < 5 { fail raised("BadZipFile", "Corrupt unicode path extra field (0x7075)") }
+            if body[0] == 1 && le32(body, 1).to_u32() == name_crc {
+                let name = std.text.from_utf8_slice(body[5..]) catch { _ => fail raised("BadZipFile", "Corrupt unicode path extra field (0x7075): invalid utf-8 bytes") }
+                if name.len() == 0 { fail kit.cfv.unported("an empty Unicode name in a ZIP entry, for which Python prints a warning") }
+                m.name = cut_at_zero(name)
+            }
+        }
+        at += 4 + size
+    }
+}
+
+fn wide(body: [u8], mut k: u64) -> u64 fails { kit.doc.Stop } {
+    if k + 8 > body.len() { fail raised("BadZipFile", "Corrupt zip64 extra field.") }
+    let value = le64(body, k)
+    k += 8
+    value
+}
+
+/// Reads the table of contents the way Python's `zipfile` does.
+/// Failures of `zipfile` itself keep its exception class.
+pub fn open_archive(d: [u8]) -> Archive fails { kit.doc.Stop } {
+    let tail = check_tail(d)?
+    let members: Vec<Member> = []
+    members.reserve(tail.count)
+    let at = tail.start
+    for _ in 0..tail.count {
+        let flags = le16(d, at + 8)
+        let name_end = at + 46 + le16(d, at + 28)
+        let extra_end = name_end + le16(d, at + 30)
+        let raw_name = d[at + 46..name_end]
+        let stored_name = decode_name(raw_name, flags)?
+        if d[at + 6] > 63 { fail raised("NotImplementedError", "zip file version ${d[at + 6] / 10}.${d[at + 6] % 10}") }
+        let member = Member {
+            name: cut_at_zero(stored_name),
+            stored_name: move stored_name,
+            flags,
+            method: le16(d, at + 10),
+            crc: le32(d, at + 16).to_u32(),
+            packed: le32(d, at + 20),
+            size: le32(d, at + 24),
+            header: le32(d, at + 42),
+            limit: 0,
+        }
+        apply_extra(d[name_end..extra_end], std.hash.crc32(raw_name), mut member)?
+        if member.header > 0x3fff_ffff_ffff_ffff { fail kit.cfv.unported("a ZIP header offset beyond any file") }
+        member.header += tail.shift
+        members.push(move member)
+        at = extra_end + le16(d, at + 32)
+    }
+    set_limits(mut members, tail.start)
+    Archive { members: move members, by_name: Map.new(), directory: tail.start }
+}
+
+/// An entry's data must end before the next header starts.
+fn set_limits(mut members: Vec<Member>, directory: u64) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..members.len() { order.push((members[i].header, i)) }
+    order.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let limit = directory
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        members[order[k].1].limit = limit
+        limit = order[k].0
+    }
+}
+
+/// Python Kit's own limits on the table of contents, in its order.
+pub fn Archive.check_members(mut z: Archive) fails { kit.doc.Stop } {
+    let offsets: Map<u64, bool> = Map.with_capacity(z.members.len())
+    let by_name: Map<str, u64> = Map.with_capacity(z.members.len())
+    let total: u64 = 0
+    for i in 0..z.members.len() {
+        let m: view Member = z.members[i]
+        if !m.name.eq(m.stored_name) || by_name.contains_str(m.name) || offsets.contains(m.header) { fail value_error("Invalid or duplicate Fusion ZIP member") }
+        if m.flags & 1 != 0 { fail value_error("Encrypted Fusion ZIP member") }
+        if m.size > MEMBER_LIMIT || m.packed > MEMBER_LIMIT { fail value_error("Fusion ZIP member exceeds size limit") }
+        total += m.size
+        if total > ARCHIVE_LIMIT { fail value_error("Fusion ZIP declared size exceeds limit") }
+        by_name.insert(m.name.clone(), i)
+        offsets.insert(m.header, true)
+    }
+    z.by_name = move by_name
+}
+
+/// Opens an archive for reading. A failure of `zipfile` becomes the message Python Kit gives.
+pub fn open_checked(d: [u8]) -> Archive fails { kit.doc.Stop } {
+    check_tail(d) catch { stop => fail prefixed("Invalid Fusion ZIP archive: ", move stop) }
+    let z = open_archive(d) catch { stop => {
+        if is_raised(stop, "BadZipFile") { fail value_error("Invalid Fusion ZIP archive") }
+        if is_raised(stop, "NotImplementedError") { fail value_error("Fusion ZIP Zstandard requires a compatible codec") }
+        fail move stop
+    } }
+    z.check_members()?
+    move z
+}
+
+fn prefixed(prefix: str, move stop: kit.doc.Stop) -> kit.doc.Stop {
+    match move stop {
+        .Failed { message, .. } => value_error("${prefix}${message}"),
+        other => move other,
+    }
+}
+
+pub fn Archive.find(z: Archive, name: str) -> Option<u64> {
+    if z.by_name.get_view_str(name) is .Some(i) { return .Some(i.to_owned()) }
+    .None
+}
+
+/// Unpacks one entry and checks its checksum. Failures keep the exception class of `zipfile`.
+pub fn Archive.unpack(z: Archive, d: [u8], index: u64) -> Vec<u8> fails { kit.doc.Stop } {
+    let m: view Member = z.members[index]
+    if m.method != 0 && m.method != 8 && m.method != 93 { fail value_error("Unsupported Fusion ZIP member compression") }
+    let from = data_start(m, d)?
+    if from + m.packed > m.limit {
+        if m.limit == m.header { fail kit.cfv.unported("overlapping ZIP entries, for which Python prints a warning") }
+        fail raised("BadZipFile", "Overlapped entries")
+    }
+    let packed = d[from..from + m.packed]
+    let out: Vec<u8> = []
+    if m.method == 0 {
+        out = packed[..std.num.min(m.packed, m.size)].to_vec()
+    } else if m.packed > 0 {
+        out = if m.method == 8 { inflate(packed, m.size)? } else { decode_zstd(packed, m.size)? }
+        out.truncate(std.num.min(out.len(), m.size))
+    }
+    if std.hash.crc32(out) != m.crc { fail raised("BadZipFile", "Bad CRC-32") }
+    move out
+}
+
+/// Checks the local header against the directory and returns where the entry's data starts.
+fn data_start(m: Member, d: [u8]) -> u64 fails { kit.doc.Stop } {
+    let at = m.header
+    if at + 30 > d.len() || !matches(d, at, b"PK\x03\x04") { fail raised("BadZipFile", "Bad file header") }
+    if m.flags & 0x20 != 0 { fail raised("NotImplementedError", "compressed patched data (flag bit 5)") }
+    if m.flags & 0x40 != 0 { fail raised("NotImplementedError", "strong encryption (flag bit 6)") }
+    let name_end = at + 30 + le16(d, at + 26)
+    let raw_name = d[at + 30..std.num.min(name_end, d.len())]
+    if !decode_name(raw_name, le16(d, at + 6))?.eq(m.stored_name) { fail raised("BadZipFile", "File name in directory and header differ.") }
+    name_end + le16(d, at + 28)
+}
+
+/// A stream that stops early keeps what it gave, so that the checksum decides.
+fn inflate(packed: [u8], size: u64) -> Vec<u8> fails { kit.doc.Stop } {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: std.num.min(size, packed.len() * 1032) }
+    std.compress.deflate.inflate_prefix_into(packed, options, std.compress.deflate.WINDOW, mut out) catch {
+        _ => fail raised("zlib.error", "damaged compressed data"),
+    }
+    move out
+}
+
+/// Python stops after the first frame, and prints a traceback for a damaged one.
+fn decode_zstd(packed: [u8], size: u64) -> Vec<u8> fails { kit.doc.Stop } {
+    let out: Vec<u8> = []
+    if packed.len() < 4 || le32(packed, 0) != std.compress.zstd.FRAME_MAGIC { fail damaged_zstd() }
+    let frame = std.compress.zstd.scan_frame(packed) catch {
+        std.compress.zstd.Error.Truncated => {
+            let decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 134217728, reject_large_window: true })
+            decoder.push(packed, mut out) catch { _ => fail damaged_zstd() }
+            return move out
+        }
+        _ => fail damaged_zstd(),
+    }
+    if frame.0.window > 134217728 { fail damaged_zstd() }
+    out.reserve(size)
+    std.compress.zstd.decompress_into(packed[..frame.1], std.u64.MAX, mut out) catch { _ => fail damaged_zstd() }
+    move out
+}
+
+fn damaged_zstd() -> kit.doc.Stop { kit.cfv.unported("a ZIP entry with damaged Zstandard data, for which Python prints a traceback") }
+
+/// Reads a named entry within `limit`. Every failure of `zipfile` reads as unreadable.
+pub fn Archive.read_member(z: Archive, d: [u8], name: str, limit: u64) -> Vec<u8> fails { kit.doc.Stop } {
+    if z.find(name) is .Some(i) {
+        if !z.members[i].is_folder() && z.members[i].size <= limit {
+            return z.unpack(d, i) catch { stop => {
+                if is_raised(stop, "BadZipFile") || is_raised(stop, "RuntimeError") { fail value_error("Unreadable Fusion archive member") }
+                fail move stop
+            } }
+        }
+    }
+    fail value_error("Missing or oversized Fusion archive member")
+}
+
+/// Whether the file has the two streams of an active Fusion design. Nothing is unpacked.
+fn has_design(d: [u8]) -> bool fails { kit.doc.Stop } {
+    let z = open_archive(d) catch { stop => {
+        if is_raised(stop, "BadZipFile") || is_raised(stop, "ValueError") { return false }
+        fail move stop
+    } }
+    let checked = try z.check_members()
+    if checked is .Err(_) { return false }
+    for m in z.members { if m.header >= z.directory { return false } }
+    for stream in ["BulkStream.dat", "MetaStream.dat"] {
+        if z.find("${DESIGN_PREFIX}${stream}") is .Some(i) { if z.members[i].is_folder() { return false } } else { return false }
+    }
+    true
+}
+
+test "a file without an end record is not an archive" {
+    assert !has_design(b"PK\x03\x04 but far too short to be a design")?
+}

@@ -1,0 +1,60 @@
+namespace kit.fusion
+
+/// Decodes UTF-8 and fails with the message of Python's strict decoder.
+pub fn decode_utf8(d: [u8]) -> str fails { kit.doc.Stop } {
+    std.text.from_utf8_slice(d) catch { _ => fail raised("UnicodeDecodeError", utf8_error(d)) }
+}
+
+fn is_tail(d: [u8], at: u64) -> bool { at < d.len() && d[at] & 0xc0 == 0x80 }
+
+fn utf8_error(d: [u8]) -> str {
+    let at: u64 = 0
+    while at < d.len() {
+        let (length, reason) = utf8_step(d, at)
+        if reason.len() == 0 {
+            at += length
+            continue
+        }
+        if length == 1 { return "'utf-8' codec can't decode byte 0x${hex2(d[at])} in position ${at}: ${reason}" }
+        return "'utf-8' codec can't decode bytes in position ${at}-${at + length - 1}: ${reason}"
+    }
+    ""
+}
+
+fn hex2(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let high = (b >> 4).to_u64()
+    let low = (b & 15).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// The length of the character at `at`, or the length of the damaged part and why it is damaged.
+fn utf8_step(d: [u8], at: u64) -> (u64, str) {
+    let b = d[at]
+    if b < 0x80 { return (1, "") }
+    if b < 0xc2 || b > 0xf4 { return (1, "invalid start byte") }
+    let size: u64 = if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    if at + 1 < d.len() {
+        let c = d[at + 1]
+        let wrong = (b == 0xe0 && c < 0xa0) || (b == 0xed && c >= 0xa0) || (b == 0xf0 && c < 0x90) || (b == 0xf4 && c >= 0x90)
+        if wrong || !is_tail(d, at + 1) { return (1, "invalid continuation byte") }
+    }
+    for k in 2..size {
+        if at + k < d.len() && !is_tail(d, at + k) { return (k, "invalid continuation byte") }
+    }
+    if at + size > d.len() { return (d.len() - at, "unexpected end of data") }
+    (size, "")
+}
+
+test "damaged UTF-8 reads as in Python" {
+    let cases: [([u8], str); 7] = [
+        (b"a\xff", "'utf-8' codec can't decode byte 0xff in position 1: invalid start byte"),
+        (b"\xe2\x82", "'utf-8' codec can't decode bytes in position 0-1: unexpected end of data"),
+        (b"\xe2(\x82", "'utf-8' codec can't decode byte 0xe2 in position 0: invalid continuation byte"),
+        (b"\xe2\x82(", "'utf-8' codec can't decode bytes in position 0-1: invalid continuation byte"),
+        (b"\xf0\x9f\x98(", "'utf-8' codec can't decode bytes in position 0-2: invalid continuation byte"),
+        (b"\xed\xa0\x80", "'utf-8' codec can't decode byte 0xed in position 0: invalid continuation byte"),
+        (b"\xc3", "'utf-8' codec can't decode byte 0xc3 in position 0: unexpected end of data"),
+    ]
+    for (bytes, message) in cases { assert utf8_error(bytes).eq(message) }
+}
