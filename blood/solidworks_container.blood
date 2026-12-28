@@ -96,7 +96,10 @@ fn inflate_later(d: [u8], h: Header) -> Inflated {
 }
 
 /// Parses the container. Every stream is inflated, because Python rejects a file for any damaged one.
-pub fn parse(d: [u8]) -> Archive needs { std.tasks.Tasks } fails { kit.doc.Stop } {
+pub fn parse(d: [u8]) -> Archive needs { std.tasks.Tasks } fails { kit.doc.Stop } { parse_within(d, MAX_DECODED)? }
+
+/// Parses a container whose streams inflate to at most `limit` bytes.
+pub fn parse_within(d: [u8], limit: u64) -> Archive needs { std.tasks.Tasks } fails { kit.doc.Stop } {
     if d.len() < 8 { fail failed("file is too short to contain an SLDPRT header") }
     let version = std.bytes.load_u32_be(d, 4).to_u64()
     if version != 3 && version != 4 { fail failed("unsupported SLDPRT container version ${version}") }
@@ -111,7 +114,7 @@ pub fn parse(d: [u8]) -> Archive needs { std.tasks.Tasks } fails { kit.doc.Stop 
         if offset >= d.len() { break }
         cursor = offset + 1
         if offset + LOCAL_MARK_SIZE > d.len() { continue }
-        match read_header(d, offset, MAX_DECODED - decoded) {
+        match read_header(d, offset, limit - decoded) {
             .Skip => {}
             .Stop { message } => {
                 stop = .Some(message.clone())

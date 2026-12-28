@@ -149,7 +149,7 @@ layer Kept: Sink {
     fn put(_chunk: [u8]) fails { std.sys.IoError } {}
 }
 
-struct Pen { out: std.bytes.Bytes, digest: bool, hash: std.crypto.Sha256 }
+struct Pen { out: std.bytes.Bytes, digest: bool, hash: std.crypto.Sha256, keep: bool = false }
 
 fn new_pen(digest: bool) -> Pen {
     Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest, hash: std.crypto.Sha256.new() }
@@ -157,7 +157,7 @@ fn new_pen(digest: bool) -> Pen {
 
 /// Hands over a full chunk so that one buffer serves the whole document.
 fn Pen.spill(mut p: Pen) needs { Sink } fails { std.sys.IoError } {
-    if p.out.len() < CHUNK { return }
+    if p.out.len() < CHUNK || p.keep { return }
     if p.digest { p.hash.update(p.out) } else { Sink.put(p.out)? }
     p.out.clear()
 }
@@ -410,4 +410,13 @@ pub fn print_decoded(doc: Doc, partial: bool) needs { std.sys.Stdio } fails { st
     provide { Printed } { p.doc(doc, 1)? }
     p.out.push_str("\n}\n")
     std.sys.Stdio.write_out(p.out)?
+}
+
+/// The document's interchange JSON as `kit decode` prints it, kept in memory.
+pub fn json_bytes(doc: Doc) -> Vec<u8> fails { Stop } {
+    let p = new_pen(false)
+    p.keep = true
+    provide { Kept } { p.doc(doc, 0) catch { _ => fail Stop.Unported { why: "a document that cannot be written as JSON" } } }
+    let Pen { out, .. } = move p
+    out.into_vec()
 }

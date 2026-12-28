@@ -248,6 +248,12 @@ fn is_product_document(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<
     fail kit.cfv.unported("a CATIA file that is neither a part nor a product")
 }
 
+/// Whether a CATIA file is a product and not a part. Files that contradict themselves are not covered.
+pub fn is_product_file(a: kit.cfv.Archive, path: str) -> bool fails { Stop } {
+    let decls = a.declarations()?
+    is_product_document(a, decls, read_parts(a, decls)?, path)?
+}
+
 fn payload(
     id: str, format: str, kind: str, schema: str, sha256: str, move data: Node, stream: str,
     move source: Node, move attributes: Vec<Field>, role: str, extension: str,
