@@ -25,6 +25,8 @@ pub struct Native {
     order: Vec<str>
     entries: Map<str, Vec<u8>>
     xml_size: u64
+    /// Each object's snapshot, written once behind the file's own bytes.
+    snapshots: Vec<kit.doc.Node>
 }
 
 /// The adapter turns every reading error into its own class, so one kind serves all of them.
@@ -266,7 +268,7 @@ pub fn load(data: [u8], with_entries: bool) -> Native fails { kit.doc.Stop } {
     }
     let schema = check_tree(x)?
     let graph = find_graph(mut x, schema)?
-    let n = Native { xml: kit.freecad.xml.empty(), objs: [], by_name: Map.new(), order: [], entries: Map.new(), xml_size: text.len() }
+    let n = Native { xml: kit.freecad.xml.empty(), objs: [], by_name: Map.new(), order: [], entries: Map.new(), xml_size: text.len(), snapshots: [] }
     read_declarations(x, graph.objects, mut n)?
     let nodes = read_data(x, graph.data, n)?
     read_dependencies(x, graph.objects, mut n)?
@@ -452,8 +454,11 @@ fn texts(items: Vec<str>) -> kit.doc.Node {
     kit.doc.Node.List(move nodes)
 }
 
-/// Everything FreeCAD stored about one object.
-fn snapshot(n: Native, o: Obj) -> kit.doc.Node {
+/// Everything FreeCAD stored about one object, as text that lies in the document's data.
+fn snapshot(n: Native, o: Obj) -> kit.doc.Node { n.snapshots[o.index].clone() }
+
+/// The same for a document that does not hold that data.
+fn snapshot_tree(n: Native, o: Obj) -> kit.doc.Node {
     let props: Vec<kit.doc.Field> = []
     let names: Vec<str> = []
     for p in o.props {

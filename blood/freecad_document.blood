@@ -246,9 +246,11 @@ fn read_document(path: str, move data: Vec<u8>, mut reads: Reads, depth: u64) ->
     let n = load(data, true)?
     let hash = std.crypto.sha256(data)
     let sha256 = std.enc.hex_str_in(hash, .Lower)
+    let size = data.len()
+    for o in n.objs { n.snapshots.push(kit.doc.write_once(snapshot_tree(n, o), mut data)) }
     let links = read_links(n, path, mut reads, depth)?
     let has_links = links.read.len() + links.missing.len() > 0
-    let b = Build { params: [], used: [], planes: [], sketches: [] }
+    let b = Build { data: move data, params: [], used: [], planes: [], sketches: [] }
     read_sketches(n, mut b)?
     let features = ordered_features(n)?
     let ranks: Map<str, u64> = Map.new()
@@ -280,7 +282,7 @@ fn read_document(path: str, move data: Vec<u8>, mut reads: Reads, depth: u64) ->
     for s in steps { if !s.kind.eq("imported") { caps.history = true } }
     for body in bodies { if body.has_material { caps.materials = true } }
     let doc = kit.doc.Doc {
-        data: [], assembly: kit.doc.none(), bodies: [], payloads: [], caps, diagnostics: move diagnostics, features: [], planes: [],
+        data: move b.data, assembly: kit.doc.none(), bodies: [], payloads: [], caps, diagnostics: move diagnostics, features: [], planes: [],
         metadata: [kit.doc.f("freecad", metadata_of(n, move links.read))],
         source: kit.doc.record("CadSource", [
             kit.doc.f("format_id", kit.doc.text("freecad.fcstd")), kit.doc.f("path", kit.doc.text(path)), kit.doc.f("sha256", kit.doc.text(sha256)),
@@ -303,8 +305,7 @@ fn read_document(path: str, move data: Vec<u8>, mut reads: Reads, depth: u64) ->
 
     let name = file_name(path)
     let digest = kit.doc.doc_digest(doc)
-    doc.payloads.push(own_payload(n, name, data.len(), sha256, digest))
+    doc.payloads.push(own_payload(n, name, size, sha256, digest))
     doc.payloads.push(binding_payload(name, hash, sha256))
-    doc.data = move data
     move doc
 }

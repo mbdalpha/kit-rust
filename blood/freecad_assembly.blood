@@ -164,9 +164,9 @@ fn configuration_node(id: str, name: str, active: bool, parent: str, suppressed:
     ])
 }
 
-/// The snapshot of a named object, or an empty mapping when the document does not hold it.
+/// The full snapshot of a named object, or an empty mapping when the document does not hold it.
 fn snapshot_of(n: Native, name: str) -> kit.doc.Node {
-    if n.by_name.get_view_str(name) is .Some(k) { return snapshot(n, n.objs[k.to_owned()]) }
+    if n.by_name.get_view_str(name) is .Some(k) { return snapshot_tree(n, n.objs[k.to_owned()]) }
     kit.doc.dict([])
 }
 

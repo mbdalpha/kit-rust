@@ -31,7 +31,14 @@ pub struct Sketch { id: str, params: Vec<str>, suppressed: bool, rules: Vec<Rule
 
 pub struct Plane { id: str, node: kit.doc.Node }
 
-pub struct Build { params: Vec<Param>, used: Vec<Used>, planes: Vec<Plane>, sketches: Vec<Sketch> }
+pub struct Build {
+    /// The file, then text that the document repeats or that is cheaper to keep written.
+    data: Vec<u8>
+    params: Vec<Param>
+    used: Vec<Used>
+    planes: Vec<Plane>
+    sketches: Vec<Sketch>
+}
 
 fn real_of(x: f64, kind: str, unit: str) -> Quantity { Quantity { value: .Real(x), kind: kind.clone(), unit: unit.clone() } }
 fn length(x: f64) -> Quantity { real_of(x, "length", "mm") }
@@ -314,12 +321,13 @@ fn read_sketch(n: Native, o: Obj, supports: Vec<Support>, mut b: Build) fails { 
         let geom = read_geom(n, node)?
         if reframe is .Some(r) { geom = r.apply(move geom) }
         let aside = is_construction(n, node)
-        entities.push(kit.doc.record("SketchEntity", [
+        let entity = kit.doc.record("SketchEntity", [
             kit.doc.f("id", kit.doc.text("$id:entity:$index")), kit.doc.f("kind", kit.doc.choice("GeometryKind", geom_kind(n.xml.get(node, "type")))),
             kit.doc.f("geometry", geom_node(n, node, geom)), kit.doc.f("construction", kit.doc.yes(aside)), kit.doc.f("fixed", kit.doc.yes(fixed.contains(index.to_i64()))),
             kit.doc.f("provenance", kit.doc.none()),
             kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad", elem(n.xml, node)), kit.doc.f("freecad_geometry_id", attribute_node(n, node, "id"))])),
-        ]))
+        ])
+        entities.push(kit.doc.write_once(entity, mut b.data))
         geoms.push(move geom)
         construction.push(aside)
     }
@@ -336,13 +344,14 @@ fn read_sketch(n: Native, o: Obj, supports: Vec<Support>, mut b: Build) fails { 
         if param is .Some(p) { params.push(p.clone()) }
         let driving = !n.xml.get(node, "IsDriving").eq("0")
         let suppressed = n.xml.get(node, "IsActive").eq("0")
-        rule_list.push(kit.doc.record("SketchConstraint", [
+        let rule = kit.doc.record("SketchConstraint", [
             kit.doc.f("id", kit.doc.text("$id:constraint:$i")), kit.doc.f("kind", kit.doc.choice("ConstraintKind", rule_kind(codes[i]))), kit.doc.f("references", kit.doc.tuple(move refs.found)),
             kit.doc.f("parameter_id", text_or_null(param ?? "")), kit.doc.f("driving", kit.doc.yes(driving)), kit.doc.f("suppressed", kit.doc.yes(suppressed)), kit.doc.f("provenance", kit.doc.none()),
             kit.doc.f("attributes", kit.doc.Node.Dict([
                 kit.doc.f("freecad", attributes(n.xml, node)), kit.doc.f("freecad_reference_slots", kit.doc.Node.List(move refs.slots)), kit.doc.f("freecad_type_code", kit.doc.signed(codes[i])),
             ])),
-        ]))
+        ])
+        rule_list.push(kit.doc.write_once(rule, mut b.data))
         rules.push(Rule { param: move param, driving, suppressed, node })
     }
     let profiles: Vec<kit.doc.Node> = []
