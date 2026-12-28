@@ -9,6 +9,10 @@ pub struct ReadOptions { partial: bool = false, configuration: Option<str> = .No
 
 pub struct Field { key: str, value: Node }
 
+/// Where the printed form and the digest form of a node lie in the document's data.
+@derive(Copy)
+pub struct Written { printed: u64, printed_len: u64, compact: u64, compact_len: u64 }
+
 pub enum Node {
     Null,
     Bool { value: bool },
@@ -21,6 +25,8 @@ pub enum Node {
     Blob { value: Vec<u8> },
     /// A range of the file that the enclosing document was read from.
     Slice { at: u64, len: u64 },
+    /// A node that `write_once` has already written behind the file, for text that a document repeats.
+    Written { at: Written },
     Tuple { value: Vec<Node> },
     List { value: Vec<Node> },
     /// A frozenset, which the caller has put in the order Python writes.
@@ -50,6 +56,9 @@ pub struct Doc {
     selections: Vec<Node> = []
     sketches: Vec<Node> = []
     units: str = "mm"
+    /// Set when the digest keeps this many payloads from the front and every byte string but payload data.
+    /// Otherwise it leaves out the first payload and all byte strings.
+    digest_payloads: Option<u64> = .None
 }
 
 @derive(Copy)
@@ -149,15 +158,15 @@ layer Kept: Sink {
     fn put(_chunk: [u8]) fails { std.sys.IoError } {}
 }
 
-struct Pen { out: std.bytes.Bytes, digest: bool, hash: std.crypto.Sha256, keep: bool = false }
+struct Pen { out: std.bytes.Bytes, digest: bool, keeps_bytes: bool, holds: bool, hash: std.crypto.Sha256 }
 
 fn new_pen(digest: bool) -> Pen {
-    Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest, hash: std.crypto.Sha256.new() }
+    Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest, keeps_bytes: false, holds: false, hash: std.crypto.Sha256.new() }
 }
 
 /// Hands over a full chunk so that one buffer serves the whole document.
 fn Pen.spill(mut p: Pen) needs { Sink } fails { std.sys.IoError } {
-    if p.out.len() < CHUNK || p.keep { return }
+    if p.holds || p.out.len() < CHUNK { return }
     if p.digest { p.hash.update(p.out) } else { Sink.put(p.out)? }
     p.out.clear()
 }
@@ -234,14 +243,19 @@ fn Pen.dict(mut p: Pen, fields: [Field], data: [u8], depth: u64, skip_wrappers: 
         if written == 0 { p.open(123, depth) } else { p.next(depth) }
         p.string(field.key)
         p.out.push_str(": ")
-        p.node(field.value, data, depth + 1)?
+        if p.keeps_bytes && field.key == "data" && is_payload(fields) { p.out.push_str("null") } else { p.node(field.value, data, depth + 1)? }
         written += 1
     }
     if written == 0 { p.out.push_str("{}") } else { p.close(125, depth) }
 }
 
+fn is_payload(fields: [Field]) -> bool {
+    if fields[0].value is .Text(kind) { return fields[0].key == "$$type" && kind == "BrepPayload" }
+    false
+}
+
 fn Pen.blob(mut p: Pen, bytes: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
-    if p.digest {
+    if p.digest && !p.keeps_bytes {
         p.out.push_str("null")
         return
     }
@@ -277,14 +291,44 @@ fn Pen.node(mut p: Pen, node: Node, data: [u8], depth: u64) needs { Sink } fails
             p.close(125, depth)
         }
         .Blob(bytes) => p.blob(bytes, depth)?,
-        // The digest form runs before the document owns its file, so it must not touch `data`.
+        // CATIA documents are hashed before they own their file, so this must not touch `data`.
         .Slice { at, len } => { if p.digest { p.out.push_str("null") } else { p.blob(data[at..at + len], depth)? } }
+        .Written(r) => {
+            if p.digest { p.out.push_bytes(data[r.compact..r.compact + r.compact_len]) } else { p.indented(data[r.printed..r.printed + r.printed_len], depth)? }
+        }
         .Tuple(items) => p.tagged("$$tuple", items, data, depth)?,
         .Set(items) => p.tagged("$$frozenset", items, data, depth)?,
         .List(items) => p.list(items, data, depth)?,
         .Dict(fields) => p.dict(fields, data, depth, false)?,
         .Doc(doc) => p.doc(doc.view_of()[0], depth)?,
     }
+}
+
+/// Copies printed text, moving every line after the first `depth` steps to the right.
+fn Pen.indented(mut p: Pen, text: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 10)
+        p.out.push_bytes(text[at..end])
+        if end == text.len() { return }
+        p.line(depth)
+        p.spill()?
+        at = end + 1
+    }
+}
+
+/// Appends both forms of `node` to `data` and returns the node that stands for them there.
+pub fn write_once(node: Node, mut data: Vec<u8>) -> Node {
+    let spans: [u64; 4] = [0, 0, 0, 0]
+    for digest in [false, true] {
+        let p = Pen { out: std.bytes.Bytes.with_capacity(2048), digest, keeps_bytes: true, holds: true, hash: std.crypto.Sha256.new() }
+        provide { Kept } { try { p.node(node, [], 0)? } catch { _ => {} } }
+        let k: u64 = if digest { 2 } else { 0 }
+        spans[k] = data.len()
+        spans[k + 1] = p.out.len()
+        data.push_bytes(p.out.view_of())
+    }
+    Node.Written { at: Written { printed: spans[0], printed_len: spans[1], compact: spans[2], compact_len: spans[3] } }
 }
 
 pub fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
@@ -352,8 +396,10 @@ fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) needs { Sink } fails { std.sys.IoEr
     p.member("brep", depth)
     p.node(doc.brep, doc.data, inner)?
     p.member("brep_payloads", depth)
-    // The first payload is always the native document, which the digest leaves out.
-    p.tuple(if p.digest { doc.payloads[1..] } else { doc.payloads[0..] }, doc.data, inner)?
+    // Without a count, the first payload is the native document, which the digest leaves out.
+    let from: u64 = if p.digest && doc.digest_payloads.is_none() { 1 } else { 0 }
+    let to = if p.digest { doc.digest_payloads ?? doc.payloads.len() } else { doc.payloads.len() }
+    p.tuple(doc.payloads[from..to], doc.data, inner)?
     p.member("capabilities", depth)
     p.open(123, inner)
     p.key("$$frozenset")
@@ -396,6 +442,7 @@ pub fn sha256_hex(data: [u8]) -> str {
 /// SHA-256 of the compact document without its source, payload bytes and wrapper metadata.
 pub fn doc_digest(doc: Doc) -> str {
     let p = new_pen(true)
+    p.keeps_bytes = doc.digest_payloads.is_some()
     provide { Kept } { try { p.doc(doc, 0)? } catch { _ => {} } }
     p.hash.update(p.out)
     std.enc.hex_str(p.hash.finish())
@@ -415,7 +462,7 @@ pub fn print_decoded(doc: Doc, partial: bool) needs { std.sys.Stdio } fails { st
 /// The document's interchange JSON as `kit decode` prints it, kept in memory.
 pub fn json_bytes(doc: Doc) -> Vec<u8> fails { Stop } {
     let p = new_pen(false)
-    p.keep = true
+    p.holds = true
     provide { Kept } { p.doc(doc, 0) catch { _ => fail Stop.Unported { why: "a document that cannot be written as JSON" } } }
     let Pen { out, .. } = move p
     out.into_vec()

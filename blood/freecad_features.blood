@@ -1,0 +1,418 @@
+namespace kit.freecad
+
+fn is_container(o: Obj) -> bool {
+    match o.type_id {
+        "App::Part" | "Part::BodyBase" | "PartDesign::Body" => true,
+        "App::DocumentObjectGroup" => o.has("SourceBodyJSON") && o.has("Tip"),
+        _ => false,
+    }
+}
+
+fn is_feature(n: Native, o: Obj) -> bool {
+    match o.type_id {
+        "App::Part" | "Part::BodyBase" | "PartDesign::Body" | "Sketcher::SketchObject" => return false,
+        _ => {}
+    }
+    if o.type_id.starts_with("Assembly::") { return false }
+    if kind_of_type(o.type_id).is_some() || is_primitive(o.type_id) { return true }
+    for p in o.props { if n.xml.child(p.node, "Part").is_some() { return true } }
+    false
+}
+
+/// Features with everything they depend on first, otherwise in document order.
+fn ordered_features(n: Native) -> Vec<u64> fails { kit.doc.Stop } {
+    let left: Vec<u64> = []
+    let pending: Vec<bool> = []
+    for i in 0..n.objs.len() {
+        let is_one = is_feature(n, n.objs[i])
+        pending.push(is_one)
+        if is_one { left.push(i) }
+    }
+    let ordered: Vec<u64> = []
+    while left.len() > 0 {
+        let ready: Vec<u64> = []
+        let later: Vec<u64> = []
+        for i in left {
+            let waits = false
+            for dep in n.objs[i].deps { if n.by_name.get_view_str(dep) is .Some(k) && pending[k.to_owned()] { waits = true } }
+            if waits { later.push(i) } else { ready.push(i) }
+        }
+        if ready.len() == 0 { fail bad("FreeCAD feature dependency graph contains a cycle") }
+        for i in ready {
+            pending[i] = false
+            ordered.push(i)
+        }
+        left = move later
+    }
+    move ordered
+}
+
+fn is_feature_kind(name: str) -> bool {
+    match name {
+        "extrusion" | "revolution" | "sweep" | "loft" | "hole" | "helix" | "fillet" | "chamfer" | "shell" | "draft" | "pattern" | "mirror" | "scale"
+        | "move" | "offset" | "primitive" | "surface" | "refine" | "reverse" | "boolean" | "imported" | "reference" | "native" => true,
+        _ => false,
+    }
+}
+
+fn feature_kind(n: Native, o: Obj) -> str {
+    let declared = kit.freecad.text.fold(string(n, o, "FeatureKind"))
+    if is_feature_kind(declared) { return move declared }
+    if o.type_id.eq("Part::Feature") { return "imported" }
+    if is_primitive(o.type_id) { return "primitive" }
+    kind_of_type(o.type_id) ?? "native"
+}
+
+/// The kind of sub-shape a name such as `Pad.Face3` points at.
+fn shape_kind(name: str) -> str {
+    let d: [u8] = name
+    let from = d.len()
+    while from > 0 && d[from - 1] != '.' { from -= 1 }
+    let token: view str = name[from..]
+    if token.starts_with("Face") { return "face" }
+    if token.starts_with("Edge") { return "edge" }
+    if token.starts_with("Vertex") { return "vertex" }
+    if token.starts_with("Axis") { return "axis" }
+    if token.starts_with("Plane") { return "plane" }
+    "native"
+}
+
+struct Pick { prop: str, target: str, part: str }
+
+fn add_picks(n: Native, node: u64, prop: str, target: str, mut picks: Vec<Pick>) {
+    for k in n.xml.children(node, "Sub") {
+        let part = n.xml.get(k, "value").to_owned()
+        if part.len() > 0 { picks.push(Pick { prop: prop.clone(), target: target.clone(), part: move part }) }
+    }
+}
+
+fn listed_target(n: Native, node: u64) -> str {
+    if n.xml.has(node, "obj") { n.xml.get(node, "obj").to_owned() } else { n.xml.get(node, "value").to_owned() }
+}
+
+fn path_node(kind: str, target: str, part: str) -> kit.doc.Node {
+    kit.doc.record("SelectionPathElement", [kit.doc.f("entity_kind", kit.doc.text(kind)), kit.doc.f("entity_id", kit.doc.text(target)), kit.doc.f("subelement", kit.doc.text(part))])
+}
+
+pub struct Selection { id: str, node: kit.doc.Node }
+
+fn selection(id: str, name: str, move path: Vec<kit.doc.Node>, move point: kit.doc.Node, native_id: str, move attributes: Vec<kit.doc.Field>) -> Selection {
+    Selection {
+        id: id.clone(),
+        node: kit.doc.record("Selection", [
+            kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("path", kit.doc.tuple(move path)), kit.doc.f("query", kit.doc.dict([])),
+            kit.doc.f("point", move point), kit.doc.f("provenance", provenance(native_id)), kit.doc.f("attributes", kit.doc.dict(move attributes)),
+        ]),
+    }
+}
+
+/// The sub-shapes a feature's link properties name.
+fn feature_selections(n: Native, o: Obj) -> Vec<Selection> {
+    let picks: Vec<Pick> = []
+    for p in o.props {
+        for k in n.xml.children(p.node, "LinkSub") {
+            let target = n.xml.get(k, "value").to_owned()
+            add_picks(n, k, p.name, target, mut picks)
+        }
+        for k in n.xml.children(p.node, "XLink") {
+            let target = n.xml.get(k, "name").to_owned()
+            add_picks(n, k, p.name, target, mut picks)
+        }
+        for k in n.xml.under(p.node, "LinkSubList", "Link") {
+            let target = listed_target(n, k)
+            add_picks(n, k, p.name, target, mut picks)
+            let part = n.xml.get(k, "sub").to_owned()
+            if part.len() > 0 { picks.push(Pick { prop: p.name.clone(), target: move target, part: move part }) }
+        }
+        for k in n.xml.under(p.node, "XLinkSubList", "XLink") {
+            let target = n.xml.get(k, "name").to_owned()
+            add_picks(n, k, p.name, target, mut picks)
+        }
+    }
+    let found: Vec<Selection> = []
+    let title = label(n, o)
+    for i in 0..picks.len() {
+        let p: view Pick = picks[i]
+        found.push(selection(
+            "freecad:selection:${o.name}:${p.prop}:$i", "$title.${p.prop}.${p.part}", [path_node(shape_kind(p.part), p.target, p.part)], kit.doc.none(),
+            "${o.name}.${p.prop}.${p.part}",
+            [
+                kit.doc.f("freecad_object", kit.doc.text(o.name)), kit.doc.f("freecad_property", kit.doc.text(p.prop)),
+                kit.doc.f("freecad_target", kit.doc.text(p.target)), kit.doc.f("freecad_subelement", kit.doc.text(p.part)),
+            ],
+        ))
+    }
+    move found
+}
+
+fn vector(n: Native, o: Obj, name: str) -> kit.doc.Node fails { kit.doc.Stop } {
+    let .Some(k) = part(n, o, name, "PropertyVector") else { return kit.doc.none() }
+    v3(V3 { x: number(n, k, "valueX", 0.0)?, y: number(n, k, "valueY", 0.0)?, z: number(n, k, "valueZ", 0.0)? })
+}
+
+/// Selections that Kit stored as objects of their own.
+fn explicit_selections(n: Native, mut found: Vec<Selection>) fails { kit.doc.Stop } {
+    for o in n.objs {
+        let id = string(n, o, "KitSelectionId")
+        if id.len() == 0 { continue }
+        let .Some(node) = o.prop("Selection") else { continue }
+        let kinds: Vec<str> = []
+        if o.prop("EntityKinds") is .Some(k) { for item in n.xml.under(k, "StringList", "String") { kinds.push(n.xml.get(item, "value").to_owned()) } }
+        let path: Vec<kit.doc.Node> = []
+        let links = n.xml.under(node, "LinkSubList", "Link")
+        for i in 0..links.len() {
+            let target = listed_target(n, links[i])
+            let parts: Vec<str> = []
+            if n.xml.has(links[i], "sub") { parts.push(n.xml.get(links[i], "sub").to_owned()) }
+            for k in n.xml.children(links[i], "Sub") { if n.xml.get(k, "value").len() > 0 { parts.push(n.xml.get(k, "value").to_owned()) } }
+            if parts.len() == 0 { parts.push("") }
+            for part in parts {
+                let kind = shape_kind(part)
+                if i < kinds.len() && kinds[i].len() > 0 { kind = kinds[i].clone() }
+                path.push(path_node(kind, target, part))
+            }
+        }
+        found.push(selection(id, label(n, o), move path, vector(n, o, "SelectionPoint")?, o.name, [kit.doc.f("freecad", snapshot(n, o))]))
+    }
+}
+
+/// The value of a property that Kit reads as a parameter.
+fn property_value(n: Native, node: u64) -> Option<Quantity> fails { kit.doc.Stop } {
+    let type_id = n.xml.get(node, "type").to_owned()
+    if type_id.eq("App::PropertyEnumeration") {
+        let .Some(k) = n.xml.child(node, "Integer") else { return .None }
+        let choices = n.xml.under(node, "CustomEnumList", "Enum")
+        let index = integer(n, k, "value", 0)?
+        let kind = if choices.len() > 0 { "string" } else { "integer" }
+        let value: Datum = .Int(index)
+        if index >= 0 && index < choices.len().to_i64() { value = .Text(n.xml.get(choices[index.to_u64()], "value").to_owned()) }
+        return .Some(Quantity { value: move value, kind: move kind, unit: "" })
+    }
+    let .Some(shape) = scalar_kind(type_id) else { return .None }
+    let .Some(k) = n.xml.child(node, shape.2) else { return .None }
+    let value: Datum = .Int(0)
+    match shape.0 {
+        "boolean" => { value = .Bool(is_true(n.xml.get(k, "value"))) }
+        "string" => { value = .Text(n.xml.get(k, "value").to_owned()) }
+        _ => { value = if shape.2.eq("Integer") { .Int(integer(n, k, "value", 0)?) } else { .Real(number(n, k, "value", 0.0)?) } }
+    }
+    .Some(Quantity { value: move value, kind: shape.0.clone(), unit: shape.1.clone() })
+}
+
+/// Turns each plain property of a feature into a parameter.
+fn feature_params(n: Native, o: Obj, owner: str, mut b: Build) -> Vec<str> fails { kit.doc.Stop } {
+    let ids: Vec<str> = []
+    let formulas = expressions(n, o)
+    let title = label(n, o)
+    for p in o.props {
+        let .Some(value) = property_value(n, p.node)? else { continue }
+        let source = formula(formulas, p.name)
+        if source.len() > 0 { b.used.push(Used { object: o.name.clone(), path: p.name.clone() }) }
+        let id = "freecad:parameter:${o.name}:${p.name}"
+        b.params.push(Param {
+            id: id.clone(), name: "$title.${p.name}", value: move value, source: move source, linked: [], owner: owner.clone(), path: p.name.clone(), origin: .Property(p.node),
+            attributes: [
+                kit.doc.f("freecad_path", kit.doc.text(p.name)), kit.doc.f("freecad_property", elem(n.xml, p.node)),
+                kit.doc.f("freecad_property_type", attribute_node(n, p.node, "type")),
+            ],
+        })
+        ids.push(move id)
+    }
+    move ids
+}
+
+fn end_condition(code: i64, type_id: str) -> str {
+    let pocket = type_id.eq("PartDesign::Pocket")
+    match code {
+        0 => "blind",
+        1 => if pocket { "through_all" } else { "up_to_last" },
+        2 => "up_to_first",
+        3 => "up_to_face",
+        4 => "two_lengths",
+        5 => "up_to_shape",
+        _ => "native",
+    }
+}
+
+fn optional(n: Native, o: Obj, name: str, kind: str, unit: str) -> kit.doc.Node fails { kit.doc.Stop } {
+    if !o.has(name) { return kit.doc.none() }
+    quantity(real_of(float(n, o, name, 0.0)?, kind, unit))
+}
+
+fn first_link(n: Native, o: Obj, first: str, second: str) -> str {
+    let name = link(n, o, first)
+    if name.len() > 0 { name } else { link(n, o, second) }
+}
+
+fn extrusion(n: Native, o: Obj) -> kit.doc.Node fails { kit.doc.Stop } {
+    if o.type_id.eq("Part::Extrusion") {
+        return kit.doc.record("ExtrusionFeature", [
+            kit.doc.f("length", quantity(length(float(n, o, "LengthFwd", 0.0)?))), kit.doc.f("end_condition", kit.doc.choice("ExtrusionEndCondition", "blind")),
+            kit.doc.f("reversed", kit.doc.yes(flag(n, o, "Reversed", false))), kit.doc.f("symmetric", kit.doc.yes(flag(n, o, "Symmetric", false))),
+            kit.doc.f("direction", vector(n, o, "Dir")?), kit.doc.f("second_length", quantity(length(float(n, o, "LengthRev", 0.0)?))),
+            kit.doc.f("second_end_condition", kit.doc.none()), kit.doc.f("offset", kit.doc.none()), kit.doc.f("second_offset", kit.doc.none()),
+            kit.doc.f("draft_angle", kit.doc.none()), kit.doc.f("second_draft_angle", kit.doc.none()),
+            kit.doc.f("up_to_reference", kit.doc.text("")), kit.doc.f("second_up_to_reference", kit.doc.text("")),
+        ])
+    }
+    let end = end_condition(choice_index(n, o, "Type", 0)?, o.type_id)
+    let side_type = choice_index(n, o, "SideType", -1)?
+    let second = if side_type == 1 { kit.doc.choice("ExtrusionEndCondition", end_condition(choice_index(n, o, "Type2", 0)?, o.type_id)) } else { kit.doc.none() }
+    kit.doc.record("ExtrusionFeature", [
+        kit.doc.f("length", quantity(length(float(n, o, "Length", 0.0)?))), kit.doc.f("end_condition", kit.doc.choice("ExtrusionEndCondition", end)),
+        kit.doc.f("reversed", kit.doc.yes(flag(n, o, "Reversed", false))), kit.doc.f("symmetric", kit.doc.yes(side_type == 2 || flag(n, o, "Midplane", false))),
+        kit.doc.f("direction", vector(n, o, "Direction")?), kit.doc.f("second_length", optional(n, o, "Length2", "length", "mm")?),
+        kit.doc.f("second_end_condition", move second), kit.doc.f("offset", optional(n, o, "Offset", "length", "mm")?), kit.doc.f("second_offset", optional(n, o, "Offset2", "length", "mm")?),
+        kit.doc.f("draft_angle", optional(n, o, "TaperAngle", "angle", "deg")?), kit.doc.f("second_draft_angle", optional(n, o, "TaperAngle2", "angle", "deg")?),
+        kit.doc.f("up_to_reference", kit.doc.text(first_link(n, o, "UpToFace", "UpToShape"))), kit.doc.f("second_up_to_reference", kit.doc.text(first_link(n, o, "UpToFace2", "UpToShape2"))),
+    ])
+}
+
+fn size_of(n: Native, o: Obj, name: str) -> kit.doc.Node fails { kit.doc.Stop } { quantity(length(float(n, o, name, 0.0)?.abs())) }
+fn angle_of(n: Native, o: Obj, name: str) -> kit.doc.Node fails { kit.doc.Stop } { quantity(real_of(float(n, o, name, 0.0)?.abs(), "angle", "deg")) }
+
+fn chamfer(n: Native, o: Obj) -> kit.doc.Node fails { kit.doc.Stop } {
+    let kind = choice_index(n, o, "ChamferType", 0)?
+    let mode = match kind { 0 => "equal_distance", 1 => "two_distances", 2 => "distance_angle", _ => "native:$kind" }
+    kit.doc.record("ChamferFeature", [
+        kit.doc.f("distance", size_of(n, o, "Size")?), kit.doc.f("mode", kit.doc.text(mode)),
+        kit.doc.f("second_distance", if kind == 1 { size_of(n, o, "Size2")? } else { kit.doc.none() }),
+        kit.doc.f("angle", if kind == 2 { angle_of(n, o, "Angle")? } else { kit.doc.none() }),
+    ])
+}
+
+fn definition(n: Native, o: Obj, kind: str, picks: Vec<Selection>) -> kit.doc.Node fails { kit.doc.Stop } {
+    let first = if picks.len() > 0 { picks[0].id.clone() } else { "" }
+    match kind {
+        "extrusion" => return extrusion(n, o)?,
+        "fillet" => {
+            let radius = float(n, o, "Radius", float(n, o, "DrivingRadius", 0.0)?)?.abs()
+            return kit.doc.record("FilletFeature", [kit.doc.f("radius", quantity(length(radius))), kit.doc.f("variable_radius_parameter_ids", kit.doc.empty())])
+        }
+        "chamfer" => return chamfer(n, o)?,
+        "shell" => return kit.doc.record("ShellFeature", [kit.doc.f("thickness", size_of(n, o, "Value")?), kit.doc.f("outward", kit.doc.yes(!flag(n, o, "Reversed", false)))]),
+        _ => {}
+    }
+    if o.type_id.eq("PartDesign::LinearPattern") {
+        let count = choice_index(n, o, "Occurrences", 1)?
+        let total = float(n, o, "Length", 0.0)?.abs()
+        let spacing = float(n, o, "Offset", 0.0)?.abs()
+        if choice_index(n, o, "Mode", 0)? == 0 && count > 1 { spacing = total / (count - 1).to_f64() }
+        return kit.doc.record("LinearPatternFeature", [
+            kit.doc.f("spacing", quantity(length(spacing))), kit.doc.f("instance_count", kit.doc.signed(count)),
+            kit.doc.f("direction_selection_id", kit.doc.text(first)), kit.doc.f("reversed", kit.doc.yes(flag(n, o, "Reversed", false))),
+        ])
+    }
+    if o.type_id.eq("PartDesign::PolarPattern") {
+        return kit.doc.record("CircularPatternFeature", [
+            kit.doc.f("angle", angle_of(n, o, "Angle")?), kit.doc.f("instance_count", kit.doc.signed(choice_index(n, o, "Occurrences", 1)?)),
+            kit.doc.f("axis_selection_id", kit.doc.text(first)), kit.doc.f("reversed", kit.doc.yes(flag(n, o, "Reversed", false))),
+        ])
+    }
+    kit.doc.record("NativeFeatureDefinition", [
+        kit.doc.f("format_id", kit.doc.text("freecad.fcstd")), kit.doc.f("type_id", kit.doc.text(o.type_id)), kit.doc.f("object_data", snapshot(n, o)),
+    ])
+}
+
+/// The boolean operation of a feature, as stored or as its type implies.
+fn operation(n: Native, o: Obj, kind: str, has_input: bool) -> kit.doc.Node fails { kit.doc.Stop } {
+    let declared = kit.freecad.text.fold(string(n, o, "Operation"))
+    if kind.eq("extrusion") || kind.eq("revolution") {
+        if o.type_id.eq("PartDesign::Pocket") || o.type_id.eq("PartDesign::Groove") { return kit.doc.choice("BooleanOperation", "cut") }
+        return kit.doc.choice("BooleanOperation", if has_input { "join" } else { "create" })
+    }
+    match declared {
+        "" => kit.doc.none(),
+        "create" | "join" | "cut" | "intersect" => kit.doc.choice("BooleanOperation", declared),
+        _ => {
+            if !kit.freecad.text.is_ascii(declared) { fail kit.cfv.unported("a feature operation with non-ASCII letters") }
+            kit.doc.text(declared)
+        }
+    }
+}
+
+pub struct Step {
+    object: u64
+    id: str
+    kind: str
+    sketch: str
+    params: Vec<str>
+    inputs: Vec<str>
+    selections: Vec<str>
+    node: kit.doc.Node
+}
+
+/// The ids of the shape payloads of one object.
+fn payloads_of(shapes: Vec<Shape>, owner: str) -> kit.doc.Node {
+    let ids: Vec<kit.doc.Node> = []
+    for s in shapes { if s.owner.eq(owner) { ids.push(kit.doc.text(s.id)) } }
+    kit.doc.Node.List(move ids)
+}
+
+fn read_step(n: Native, order: u64, features: Vec<u64>, ranks: Map<str, u64>, shapes: Vec<Shape>, mut b: Build, mut selections: Vec<Selection>) -> Step fails { kit.doc.Stop } {
+    let o: view Obj = n.objs[features[order]]
+    let id = "freecad:feature:${o.name}"
+    let kind = feature_kind(n, o)
+    let picks = feature_selections(n, o)
+    let params = feature_params(n, o, id, mut b)?
+    let inputs: Vec<str> = []
+    for dep in o.deps {
+        if ranks.get_view_str(dep) is .Some(r) && r.to_owned() < order {
+            let input = "freecad:feature:$dep"
+            if !inputs.contains(input) { inputs.push(move input) }
+        }
+    }
+    let profile = first_link(n, o, "Profile", "Base")
+    let sketch = ""
+    if n.by_name.get_view_str(profile) is .Some(i) && is_sketch(n.objs[i.to_owned()]) { sketch = "freecad:sketch:$profile" }
+    let picked: Vec<str> = []
+    for s in picks { picked.push(s.id.clone()) }
+    let node = kit.doc.record("FeatureStep", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("kind", kit.doc.choice("FeatureKind", kind)), kit.doc.f("order", kit.doc.int(order)),
+        kit.doc.f("input_feature_ids", text_tuple(inputs)), kit.doc.f("sketch_id", text_or_null(sketch)), kit.doc.f("parameter_ids", text_tuple(params)),
+        kit.doc.f("operation", operation(n, o, kind, inputs.len() > 0)?), kit.doc.f("definition", definition(n, o, kind, picks)?), kit.doc.f("selection_ids", text_tuple(picked)),
+        kit.doc.f("suppressed", kit.doc.yes(flag(n, o, "Suppressed", false))), kit.doc.f("configuration_states", kit.doc.empty()), kit.doc.f("provenance", provenance(o.name)),
+        kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("brep_payload_ids", payloads_of(shapes, o.name)), kit.doc.f("freecad", snapshot(n, o))])),
+        kit.doc.f("output_body_ids", kit.doc.empty()),
+    ])
+    for s in move picks { selections.push(move s) }
+    Step { object: o.index, id: move id, kind: move kind, sketch: move sketch, params: move params, inputs: move inputs, selections: move picked, node: move node }
+}
+
+pub struct Body { id: str, final_step: str, has_material: bool, node: kit.doc.Node }
+
+fn body_node(id: str, name: str, step: str, material: str, move origin: kit.doc.Node, move attributes: Vec<kit.doc.Field>) -> kit.doc.Node {
+    let topology: Vec<kit.doc.Field> = []
+    for key in ["solid_count", "shell_count", "face_count", "edge_count", "vertex_count"] { topology.push(kit.doc.f(key, kit.doc.int(0))) }
+    for key in ["volume", "surface_area", "bounding_box", "valid"] { topology.push(kit.doc.f(key, kit.doc.none())) }
+    kit.doc.record("Body", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("final_feature_id", kit.doc.text(step)),
+        kit.doc.f("topology", kit.doc.record("TopologySummary", move topology)),
+        kit.doc.f("material_id", text_or_null(material)), kit.doc.f("provenance", move origin), kit.doc.f("attributes", kit.doc.dict(move attributes)),
+    ])
+}
+
+fn read_bodies(n: Native, steps: Vec<Step>, ranks: Map<str, u64>, shapes: Vec<Shape>, is_assembly: bool) -> Vec<Body> {
+    let bodies: Vec<Body> = []
+    for o in n.objs {
+        if !is_container(o) { continue }
+        let last = link(n, o, "Tip")
+        if !ranks.contains_str(last) {
+            last = ""
+            for name in link_list(n, o, "Group") { if ranks.contains_str(name) { last = name.clone() } }
+        }
+        if last.len() == 0 { continue }
+        let id = "freecad:body:${o.name}"
+        let step = "freecad:feature:$last"
+        let node = body_node(id, label(n, o), step, string(n, o, "MaterialId"), provenance(o.name), [
+            kit.doc.f("brep_payload_ids", payloads_of(shapes, o.name)), kit.doc.f("freecad", snapshot(n, o)), kit.doc.f("tip", kit.doc.text(last)),
+        ])
+        bodies.push(Body { id: move id, final_step: move step, has_material: string(n, o, "MaterialId").len() > 0, node: move node })
+    }
+    if bodies.len() == 0 && steps.len() > 0 && !is_assembly {
+        let step = steps[steps.len() - 1].id.clone()
+        let node = body_node("freecad:body:default", "Body", step, "", kit.doc.none(), [kit.doc.f("freecad_generated", kit.doc.yes(true))])
+        bodies.push(Body { id: "freecad:body:default", final_step: move step, has_material: false, node: move node })
+    }
+    move bodies
+}

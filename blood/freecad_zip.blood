@@ -1,0 +1,286 @@
+namespace kit.freecad.zip
+
+const MAX_ENTRIES: u64 = 16384
+const MAX_ENTRY: u64 = 536870912
+const MAX_TOTAL: u64 = 1073741824
+const MAX_RATIO: f64 = 500.0
+
+/// Code points of the bytes 128 to 255 in code page 437, which old ZIP names use.
+const CP437: [u32; 128] = [0x00c7, 0x00fc, 0x00e9, 0x00e2, 0x00e4, 0x00e0, 0x00e5, 0x00e7, 0x00ea, 0x00eb, 0x00e8, 0x00ef, 0x00ee, 0x00ec, 0x00c4, 0x00c5, 0x00c9, 0x00e6, 0x00c6, 0x00f4, 0x00f6, 0x00f2, 0x00fb, 0x00f9, 0x00ff, 0x00d6, 0x00dc, 0x00a2, 0x00a3, 0x00a5, 0x20a7, 0x0192, 0x00e1, 0x00ed, 0x00f3, 0x00fa, 0x00f1, 0x00d1, 0x00aa, 0x00ba, 0x00bf, 0x2310, 0x00ac, 0x00bd, 0x00bc, 0x00a1, 0x00ab, 0x00bb, 0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255d, 0x255c, 0x255b, 0x2510, 0x2514, 0x2534, 0x252c, 0x251c, 0x2500, 0x253c, 0x255e, 0x255f, 0x255a, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256c, 0x2567, 0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256b, 0x256a, 0x2518, 0x250c, 0x2588, 0x2584, 0x258c, 0x2590, 0x2580, 0x03b1, 0x00df, 0x0393, 0x03c0, 0x03a3, 0x03c3, 0x00b5, 0x03c4, 0x03a6, 0x0398, 0x03a9, 0x03b4, 0x221e, 0x03c6, 0x03b5, 0x2229, 0x2261, 0x00b1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00f7, 0x2248, 0x00b0, 0x2219, 0x00b7, 0x221a, 0x207f, 0x00b2, 0x25a0, 0x00a0]
+
+/// Why an entry cannot be read. Python tells the two apart only by exception class.
+pub enum Unreadable { Damaged, Unported { why: str } }
+
+pub struct Member {
+    name: str
+    folder: bool
+    /// The name as the archive spells it, before cutting at a zero byte.
+    stored_name: str
+    flags: u64
+    method: u64
+    crc: u32
+    packed: u64
+    size: u64
+    header: i64
+    /// Where the next local header, or the central directory, starts.
+    limit: i64
+    mode: u64
+}
+
+pub struct Zip { members: Vec<Member>, by_name: Map<str, u64> }
+
+fn bad(message: str) -> kit.doc.Stop { kit.doc.Stop.Failed { kind: "FreeCadAdapterA", message: message.clone() } }
+fn not_zip() -> kit.doc.Stop { bad("source is not an FCStd ZIP archive") }
+
+fn le16(d: [u8], at: u64) -> u64 { d[at].to_u64() | (d[at + 1].to_u64() << 8) }
+fn le32(d: [u8], at: u64) -> u64 { le16(d, at) | (le16(d, at + 2) << 16) }
+fn le64(d: [u8], at: u64) -> u64 { le32(d, at) | (le32(d, at + 4) << 32) }
+
+fn matches(d: [u8], at: u64, mark: [u8]) -> bool {
+    at + mark.len() <= d.len() && std.bytes.cmp(d[at..at + mark.len()], mark) is .Equal
+}
+
+fn decode_name(d: [u8], flags: u64) -> str fails { Unreadable } {
+    if flags & 0x800 != 0 { return std.text.from_utf8_slice(d) catch { _ => fail Unreadable.Unported("an archive entry name that is not UTF-8") } }
+    let ascii = true
+    for b in d { if b >= 128 { ascii = false } }
+    if ascii { return std.text.from_utf8_slice(d) ?? "" }
+    let name = ""
+    for b in d { std.text.push_scalar(mut name, if b < 128 { b.to_u32() } else { CP437[b.to_u64() - 128] }) }
+    move name
+}
+
+fn cut_at_zero(name: str) -> str {
+    let bytes: [u8] = name
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), 0)
+    name[0..end].clone()
+}
+
+struct Directory { at: u64, size: u64, shift: i64 }
+
+/// Finds the end record the way Python does: a comment-free tail first, then the last mark
+/// within the longest possible comment.
+fn find_directory(d: [u8]) -> Directory fails { kit.doc.Stop } {
+    let total = d.len()
+    if total < 22 { fail not_zip() }
+    let at = total - 22
+    if !(matches(d, at, b"PK\x05\x06") && d[total - 1] == 0 && d[total - 2] == 0) {
+        let floor = if total > 65557 { total - 65557 } else { 0 }
+        let k = total - 3
+        while k > floor && !matches(d, k - 1, b"PK\x05\x06") { k -= 1 }
+        if k == floor || k - 1 + 22 > total { fail not_zip() }
+        at = k - 1
+    }
+    let size = le32(d, at + 12)
+    let offset = le32(d, at + 16)
+    if at >= 20 && matches(d, at - 20, b"PK\x06\x07") {
+        let locator = at - 20
+        let record = le64(d, locator + 8)
+        if le32(d, locator + 4) != 0 || le32(d, locator + 16) > 1 || locator < 56 || record > locator - 56 { fail not_zip() }
+        let extra = locator - 56 - record
+        if !matches(d, record, b"PK\x06\x06") && extra != 0 {
+            record = locator - 56
+            extra = 0
+        }
+        if !matches(d, record, b"PK\x06\x06") { fail not_zip() }
+        size = le64(d, record + 40)
+        offset = le64(d, record + 48)
+        let given = le64(d, locator + 8)
+        if size > given || offset != given - size || le64(d, record + 4) != 44 + extra { fail not_zip() }
+        at = locator - 56 - extra
+    }
+    if size > at { fail not_zip() }
+    Directory { at: at - size, size, shift: at.to_i64() - size.to_i64() - offset.to_i64() }
+}
+
+/// Applies the ZIP64 sizes and the Unicode name an entry's extra field may carry.
+fn apply_extra(extra: [u8], name_crc: u32, mut m: Member) fails { kit.doc.Stop } {
+    let at: u64 = 0
+    let wide_header = false
+    while extra.len() - at >= 4 {
+        let kind = le16(extra, at)
+        let size = le16(extra, at + 2)
+        if at + 4 + size > extra.len() { fail not_zip() }
+        let body = extra[at + 4..at + 4 + size]
+        if kind == 1 {
+            let k: u64 = 0
+            if m.size == 0xffff_ffff || m.size == std.u64.MAX {
+                if k + 8 > body.len() { fail not_zip() }
+                m.size = le64(body, k)
+                k += 8
+            }
+            if m.packed == 0xffff_ffff {
+                if k + 8 > body.len() { fail not_zip() }
+                m.packed = le64(body, k)
+                k += 8
+            }
+            if m.header == 0xffff_ffff && !wide_header {
+                if k + 8 > body.len() { fail not_zip() }
+                let header = le64(body, k)
+                if header > 0x3fff_ffff_ffff_ffff { fail kit.cfv.unported("a ZIP header offset beyond the file") }
+                m.header = header.to_i64()
+                wide_header = true
+            }
+        } else if kind == 0x7075 {
+            if body.len() < 5 { fail not_zip() }
+            if body[0] == 1 && le32(body, 1).to_u32() == name_crc {
+                let name = std.text.from_utf8_slice(body[5..]) catch { _ => fail not_zip() }
+                if name.len() == 0 { fail kit.cfv.unported("an empty Unicode name in a ZIP entry") }
+                m.name = cut_at_zero(name)
+            }
+        }
+        at += 4 + size
+    }
+}
+
+fn read_directory(d: [u8]) -> Vec<Member> fails { kit.doc.Stop } {
+    let dir = find_directory(d)?
+    let end = dir.at + dir.size
+    let members: Vec<Member> = []
+    let at = dir.at
+    while at < end {
+        if at + 46 > end || !matches(d, at, b"PK\x01\x02") { fail not_zip() }
+        let flags = le16(d, at + 8)
+        let name_end = std.num.min(at + 46 + le16(d, at + 28), end)
+        let extra_end = std.num.min(at + 46 + le16(d, at + 28) + le16(d, at + 30), end)
+        let raw_name = d[at + 46..name_end]
+        let name = decode_name(raw_name, flags) catch {
+            Unreadable.Damaged => fail not_zip(),
+            Unreadable.Unported(why) => fail kit.cfv.unported(why),
+        }
+        if d[at + 6] > 63 { fail kit.cfv.unported("a ZIP entry that needs a newer ZIP version") }
+        let member = Member {
+            name: cut_at_zero(name),
+            folder: false,
+            stored_name: move name,
+            flags,
+            method: le16(d, at + 10),
+            crc: le32(d, at + 16).to_u32(),
+            packed: le32(d, at + 20),
+            size: le32(d, at + 24),
+            header: le32(d, at + 42).to_i64(),
+            limit: 0,
+            mode: le32(d, at + 38) >> 16,
+        }
+        apply_extra(d[name_end..extra_end], std.hash.crc32(raw_name), mut member)?
+        member.header += dir.shift
+        members.push(move member)
+        at += 46 + le16(d, at + 28) + le16(d, at + 30) + le16(d, at + 32)
+    }
+    set_limits(mut members, dir.at.to_i64())
+    move members
+}
+
+/// An entry's data must end before the next header starts.
+fn set_limits(mut members: Vec<Member>, directory: i64) {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..members.len() { order.push((members[i].header, i)) }
+    order.sort_by({ (a: (i64, u64), b: (i64, u64)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let limit = directory
+    let k = order.len()
+    while k > 0 {
+        k -= 1
+        members[order[k].1].limit = limit
+        limit = order[k].0
+    }
+}
+
+/// Refuses names that could leave the archive's own folder.
+pub fn check_name(name: str) fails { kit.doc.Stop } {
+    let unsafe_name = name.len() == 0
+    let bytes: [u8] = name
+    let from: u64 = 0
+    let first = true
+    for i in 0..=bytes.len() {
+        if i < bytes.len() && bytes[i] != '/' {
+            if bytes[i] == '\\' || bytes[i] == 0 || (first && bytes[i] == ':') { unsafe_name = true }
+            continue
+        }
+        let size = i - from
+        if size == 0 || (size == 1 && bytes[from] == '.') || (size == 2 && bytes[from] == '.' && bytes[from + 1] == '.') { unsafe_name = true }
+        first = false
+        from = i + 1
+    }
+    if unsafe_name { fail bad("FCStd archive contains an unsafe entry name") }
+}
+
+fn check_member(mut m: Member, by_name: Map<str, u64>) fails { kit.doc.Stop } {
+    let bytes: [u8] = m.name
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let folder = end < bytes.len()
+    if folder { m.name = m.name[0..end].clone() }
+    m.folder = folder
+    check_name(m.name)?
+    if by_name.contains_str(m.name) { fail bad("FCStd archive contains duplicate entries") }
+    if m.flags & 1 != 0 { fail bad("FCStd archive contains an encrypted entry") }
+    if m.mode & 0xf000 == 0xa000 { fail bad("FCStd archive contains a symbolic link") }
+    if folder { return }
+    if m.size > MAX_ENTRY { fail bad("FCStd archive entry exceeds safe limits") }
+    if m.size > 0 && m.packed == 0 { fail bad("FCStd archive has an invalid compressed entry") }
+    if m.packed > 0 && m.size.to_f64() / m.packed.to_f64() > MAX_RATIO { fail bad("FCStd archive compression ratio is unsafe") }
+}
+
+/// Reads the table of contents and applies Python Kit's safety limits in its order.
+pub fn open(d: [u8]) -> Zip fails { kit.doc.Stop } {
+    let members = read_directory(d)?
+    if members.len() == 0 || members.len() > MAX_ENTRIES { fail bad("FCStd archive entry count is outside safe limits") }
+    let by_name: Map<str, u64> = Map.with_capacity(members.len())
+    let total: u64 = 0
+    for i in 0..members.len() {
+        check_member(mut members[i], by_name)?
+        by_name.insert(members[i].name.clone(), i)
+        if !members[i].folder { total += members[i].size }
+        if total > MAX_TOTAL { fail bad("FCStd archive exceeds safe limits") }
+    }
+    Zip { members: move members, by_name: move by_name }
+}
+
+pub fn Zip.find(z: Zip, name: str) -> Option<u64> {
+    if z.by_name.get_view_str(name) is .Some(i) { return .Some(i.to_owned()) }
+    .None
+}
+
+/// Unpacks one entry and checks its checksum.
+pub fn Zip.read(z: Zip, d: [u8], index: u64) -> Vec<u8> fails { Unreadable } {
+    let m: view Member = z.members[index]
+    if m.header < 0 { fail Unreadable.Unported("a ZIP entry before the start of the file") }
+    let at = m.header.to_u64()
+    if at + 30 > d.len() || !matches(d, at, b"PK\x03\x04") { fail Unreadable.Damaged }
+    if m.flags & 0x60 != 0 { fail Unreadable.Damaged }
+    let name_at = at + 30
+    let name_end = name_at + le16(d, at + 26)
+    let from = name_end + le16(d, at + 28)
+    let name = decode_name(d[std.num.min(name_at, d.len())..std.num.min(name_end, d.len())], le16(d, at + 6))?
+    if !name.eq(m.stored_name) { fail Unreadable.Damaged }
+    if from.to_i64() + m.packed.to_i64() > m.limit {
+        if m.limit == m.header { fail Unreadable.Unported("overlapping ZIP entries, for which Python prints a warning") }
+        fail Unreadable.Damaged
+    }
+    let packed = d[from..from + m.packed]
+    let out: Vec<u8> = []
+    if m.method == 0 {
+        out = packed[..std.num.min(m.packed, m.size)].to_vec()
+    } else if m.method == 8 {
+        if m.packed > 0 {
+            let hint = std.num.min(m.size, m.packed * 1032)
+            out = std.compress.deflate.inflate(packed, std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: hint }) catch {
+                // A stream that stops early keeps what it gave, and the checksum then fails.
+                std.compress.deflate.Error.Truncated => fail Unreadable.Damaged,
+                _ => fail Unreadable.Unported("a ZIP entry with damaged compressed data, for which Python prints a traceback"),
+            }
+            out.truncate(std.num.min(out.len(), m.size))
+        }
+    } else if m.method == 12 || m.method == 14 || m.method == 93 {
+        fail Unreadable.Unported("a ZIP entry that is not stored or deflated")
+    } else { fail Unreadable.Damaged }
+    if std.hash.crc32(out) != m.crc { fail Unreadable.Damaged }
+    move out
+}
+
+test "unsafe names are refused" {
+    for name in ["", "/a", "a//b", "../a", "a/..", "./a", "c:/a", "a\\b"] {
+        assert (try check_name(name)).is_err()
+    }
+    assert (try check_name("a/b:c")).is_ok()
+}

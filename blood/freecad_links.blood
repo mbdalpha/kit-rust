@@ -1,0 +1,307 @@
+namespace kit.freecad
+
+const NAME_LIMIT: u64 = 128
+
+/// A number as it is typed into a cell or stored in a property, with its unit.
+struct Literal { number: f64, unit: str }
+
+@derive(Copy)
+struct Unit { factor: f64, length: i64, angle: i64 }
+
+fn unit_of(name: str) -> Option<Unit> {
+    match name {
+        "mm" => .Some(Unit { factor: 1.0, length: 1, angle: 0 }),
+        "cm" => .Some(Unit { factor: 10.0, length: 1, angle: 0 }),
+        "m" => .Some(Unit { factor: 1000.0, length: 1, angle: 0 }),
+        "in" => .Some(Unit { factor: 25.4, length: 1, angle: 0 }),
+        "ft" => .Some(Unit { factor: std.f64.from_bits(0x40730ccccccccccd), length: 1, angle: 0 }),
+        "rad" => .Some(Unit { factor: 1.0, length: 0, angle: 1 }),
+        "deg" => .Some(Unit { factor: std.f64.from_bits(0x3f91df46a2529d39), length: 0, angle: 1 }),
+        "" => .Some(Unit { factor: 1.0, length: 0, angle: 0 }),
+        _ => .None,
+    }
+}
+
+fn unit_kind(u: Unit) -> str { if u.length == 1 { "length" } else if u.angle == 1 { "angle" } else { "number" } }
+
+fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+fn is_gap(b: u8) -> bool { b == 32 || b == 9 }
+
+/// How many digits start at `at`.
+fn digit_run(d: [u8], at: u64) -> u64 {
+    let end = at
+    while end < d.len() && is_ascii_digit(d[end]) { end += 1 }
+    end - at
+}
+
+/// The spelling of a literal: where its number and exponent end, and where its unit starts.
+@derive(Copy)
+struct Spelled { mantissa: u64, number: u64, unit: u64 }
+
+fn spell(d: [u8]) -> Option<Spelled> {
+    let at: u64 = if d.len() > 0 && (d[0] == '+' || d[0] == '-') { 1 } else { 0 }
+    let whole = digit_run(d, at)
+    at += whole
+    let part: u64 = 0
+    if at < d.len() && d[at] == '.' {
+        part = digit_run(d, at + 1)
+        at += 1 + part
+    }
+    if (whole == 0 && part == 0) || whole > 64 || part > 64 { return .None }
+    let s = Spelled { mantissa: at, number: at, unit: at }
+    if at < d.len() && (d[at] | 32) == 'e' {
+        let from = at + 1
+        if from < d.len() && (d[from] == '+' || d[from] == '-') { from += 1 }
+        let power = digit_run(d, from)
+        if power > 3 { return .None }
+        if power > 0 { s.number = from + power }
+    }
+    at = s.number
+    while at < d.len() && is_gap(d[at]) { at += 1 }
+    s.unit = at
+    if d.len() - at > 8 { return .None }
+    for b in d[at..] { if !is_letter(b) { return .None } }
+    .Some(s)
+}
+
+fn read_literal(source: str) -> Option<Literal> {
+    if std.text.char_count(source) > 256 { return .None }
+    let text = kit.freecad.text.strip(source).to_owned()
+    if text.starts_with("=") { text = kit.freecad.text.strip(text[1..]).to_owned() }
+    let d: [u8] = text
+    let .Some(s) = spell(d) else { return .None }
+    let name = text[s.unit..].clone()
+    let .Some(unit) = unit_of(name) else { return .None }
+    if s.number > s.mantissa {
+        let power: u64 = 0
+        for b in d[s.mantissa + 1..s.number] { if is_ascii_digit(b) { power = power * 10 + (b - '0').to_u64() } }
+        if power > 308 { return .None }
+    }
+    let number = std.num.parse_f64_bytes(d[..s.number]) catch { _ => return .None }
+    if !number.is_finite() { return .None }
+    if number == 0.0 { for b in d[..s.mantissa] { if b >= '1' && b <= '9' { return .None } } }
+    let size = number * unit.factor
+    if !size.is_finite() || (number != 0.0 && size == 0.0) { return .None }
+    .Some(Literal { number, unit: move name })
+}
+
+/// The value in base units with its dimension, when the unit fits the kind.
+fn base_value(q: Quantity) -> Option<(f64, Unit)> {
+    let .Some(unit) = unit_of(q.unit) else { return .None }
+    let kind = unit_kind(unit)
+    if !(q.kind.eq(kind) || (q.kind.eq("integer") && kind.eq("number"))) { return .None }
+    let number = match q.value {
+        .Int(v) => v.to_f64(),
+        .Real(v) => v,
+        _ => return .None,
+    }
+    let size = number * unit.factor
+    if !size.is_finite() { return .None }
+    .Some((size, unit))
+}
+
+/// Whether a quantity in base units equals a stored value to twelve digits.
+fn agrees(size: f64, length: i64, angle: i64, stored_value: Quantity) -> bool {
+    let .Some(base) = base_value(stored_value) else { return false }
+    if base.1.length != length || base.1.angle != angle { return false }
+    if base.0 == size { return true }
+    let gap = (base.0 - size).abs()
+    gap <= (1e-12 * size).abs() || gap <= (1e-12 * base.0).abs() || gap <= 1e-12
+}
+
+/// Whether the text a parameter was read from spells exactly its value, and not a fallback.
+fn has_saved_value(n: Native, p: Param) -> bool fails { kit.doc.Stop } {
+    if std.text.char_count(p.path) > 1024 { return false }
+    let text = ""
+    match p.origin {
+        .Property(node) => {
+            let .Some(shape) = scalar_kind(n.xml.get(node, "type").to_owned()) else { return false }
+            let kids = n.xml.all(node)
+            if kids.len() != 1 || !n.xml.is_tag(kids[0], shape.2) || n.xml.first(kids[0]).is_some() || !n.xml.has(kids[0], "value") { return false }
+            text = n.xml.get(kids[0], "value").to_owned()
+        }
+        .Rule(node) => {
+            let code = n.xml.get(node, "Type").to_owned()
+            let digits: [u8] = code
+            if digits.len() == 0 || digits.len() > 3 || digit_run(digits, 0) != digits.len() || p.path.len() > "Constraints[999999]".len() || !n.xml.has(node, "Value") { return false }
+            text = n.xml.get(node, "Value").to_owned()
+        }
+        .Other => return false,
+    }
+    if std.text.char_count(text) > 128 { return false }
+    let kept = kit.freecad.text.strip(text).to_owned()
+    let d: [u8] = kept
+    let .Some(s) = spell(d) else { return false }
+    if s.unit != d.len() { return false }
+    if p.value.kind.eq("integer") {
+        let from: u64 = if d[0] == '+' || d[0] == '-' { 1 } else { 0 }
+        if digit_run(d, from) != d.len() - from { return false }
+        return kit.freecad.text.whole(kept)? is .Value(v) && p.value.value is .Int(w) && v == w
+    }
+    if !(p.value.kind.eq("number") || p.value.kind.eq("length") || p.value.kind.eq("angle")) { return false }
+    let .Some(read) = read_literal("$kept ${p.value.unit}") else { return false }
+    read.unit.eq(p.value.unit) && p.value.value is .Real(v) && v == read.number
+}
+
+/// The end of the name that starts at `at`, or `at` when there is none within the length limit.
+fn name_end(d: [u8], at: u64) -> u64 {
+    if at >= d.len() || !(is_letter(d[at]) || d[at] == '_') { return at }
+    let end = at + 1
+    while end < d.len() && (is_letter(d[end]) || is_ascii_digit(d[end]) || d[end] == '_') { end += 1 }
+    if end - at > NAME_LIMIT { at } else { end }
+}
+
+fn skip_gaps(d: [u8], at: u64) -> u64 {
+    let end = at
+    while end < d.len() && is_gap(d[end]) { end += 1 }
+    end
+}
+
+/// The profile and length formula of a pad that FreeCAD stored in its plainest form.
+fn pad_formula(n: Native, o: Obj) -> Option<Formula> {
+    if !o.type_id.eq("PartDesign::Pad") { return .None }
+    let x: view kit.freecad.xml.Xml = n.xml
+    let .Some(profile) = o.prop("Profile") else { return .None }
+    let .Some(engine) = o.prop("ExpressionEngine") else { return .None }
+    if !x.get(profile, "type").eq("App::PropertyLinkSub") || !x.get(engine, "type").eq("App::PropertyExpressionEngine") { return .None }
+    let links = x.all(profile)
+    let groups = x.all(engine)
+    if links.len() != 1 || groups.len() != 1 { return .None }
+    let e = x.elems[links[0]]
+    if !x.is_tag(links[0], "LinkSub") || e.attrs_end - e.attrs != 2 || !x.has(links[0], "value") || !x.get(links[0], "count").eq("0") || x.first(links[0]).is_some() { return .None }
+    let rows = x.all(groups[0])
+    let count = "${rows.len()}"
+    if !x.is_tag(groups[0], "ExpressionEngine") || !x.get(groups[0], "count").eq(count) { return .None }
+    let found: u64 = 0
+    let plain = false
+    let source = ""
+    for row in rows {
+        if !x.is_tag(row, "Expression") { return .None }
+        let path = x.get(row, "path").to_owned()
+        if !without_dots(path).eq("Length") { continue }
+        found += 1
+        plain = path.eq("Length") || path.eq(".Length")
+        source = x.get(row, "expression").to_owned()
+    }
+    let target = x.get(links[0], "value").to_owned()
+    if found != 1 || !plain || target.len() == 0 || source.len() == 0 { return .None }
+    .Some(Formula { path: move target, source: move source })
+}
+
+/// The index of the one driving length parameter that a sketch dimension of this name controls.
+fn find_dimension(n: Native, s: Sketch, name: str, params: Vec<Param>) -> Option<u64> fails { kit.doc.Stop } {
+    let count: u64 = 0
+    let at: u64 = 0
+    for i in 0..s.rules.len() {
+        if n.xml.get(s.rules[i].node, "Name").eq(name) {
+            count += 1
+            at = i
+        }
+    }
+    if count != 1 { return .None }
+    let r: view Rule = s.rules[at]
+    if r.suppressed || !r.driving { return .None }
+    let .Some(id) = r.param else { return .None }
+    for i in 0..params.len() {
+        let p: view Param = params[i]
+        if !p.id.eq(id) { continue }
+        if p.source.len() > 0 || !p.value.kind.eq("length") || !p.owner.eq(s.id) || !has_saved_value(n, p)? { return .None }
+        return .Some(i)
+    }
+    .None
+}
+
+/// Links each pad length of the form `Sketch.Constraints.Name / 2` to that sketch dimension,
+/// as long as the stored values agree with the formula.
+fn link_pad_lengths(n: Native, steps: Vec<Step>, mut b: Build) fails { kit.doc.Stop } {
+    for step in steps {
+        let .Some(evidence) = pad_formula(n, n.objs[step.object]) else { continue }
+        let sketch: Option<u64> = .None
+        for i in 0..b.sketches.len() { if b.sketches[i].id.eq(step.sketch) { sketch = .Some(i) } }
+        let .Some(k) = sketch else { continue }
+        if b.sketches[k].suppressed { continue }
+        let length_id = "freecad:parameter:${n.objs[step.object].name}:Length"
+        let found: Option<u64> = .None
+        for i in 0..b.params.len() { if b.params[i].id.eq(length_id) && step.params.contains(length_id) { found = .Some(i) } }
+        let .Some(at) = found else { continue }
+        let target: Option<str> = .None
+        {
+            let p: view Param = b.params[at]
+            let .Property(node) = p.origin else { continue }
+            if !n.xml.get(node, "type").eq("App::PropertyLength") || !p.source.eq(evidence.source) || std.text.char_count(p.source) > 1024 { continue }
+            let text = kit.freecad.text.strip(p.source).to_owned()
+            let d: [u8] = text
+            let first = name_end(d, 0)
+            let mark = ".Constraints."
+            if first == 0 || !text[..first].eq(evidence.path) || !text[first..].starts_with(mark) { continue }
+            let from = first + mark.len()
+            let end = name_end(d, from)
+            if end == from { continue }
+            let slash = skip_gaps(d, end)
+            if slash >= d.len() || d[slash] != '/' { continue }
+            let digits = skip_gaps(d, slash + 1)
+            if digits == d.len() || digit_run(d, digits) != d.len() - digits { continue }
+            let .Some(dim) = find_dimension(n, b.sketches[k], text[from..end], b.params)? else { continue }
+            if !has_saved_value(n, p)? { continue }
+            let divisor = std.num.parse_f64_bytes(d[digits..]) catch { _ => continue }
+            let .Some(base) = base_value(b.params[dim].value) else { continue }
+            if !divisor.is_finite() || divisor == 0.0 || !agrees(base.0 / divisor, 1, 0, p.value) { continue }
+            target = .Some(b.params[dim].id.clone())
+        }
+        if move target is .Some(id) { b.params[at].linked = [move id] }
+    }
+}
+
+/// Adds the expressions that no parameter has claimed.
+fn add_other_expressions(n: Native, mut b: Build) {
+    let used: Set<str> = Set.new()
+    for u in b.used { let _ = used.insert("${u.object} ${u.path}") }
+    let ids: Set<str> = Set.new()
+    for p in b.params { let _ = ids.insert(p.id.clone()) }
+    for o in n.objs {
+        for f in expressions(n, o) {
+            if used.contains_str("${o.name} ${f.path}") { continue }
+            let base = "freecad:parameter:${o.name}:expression:${plain_path(f.path)}"
+            let id = base.clone()
+            let next: u64 = 2
+            while !ids.insert(id.clone()) {
+                id = "$base:$next"
+                next += 1
+            }
+            b.params.push(Param {
+                id: move id, name: "${label(n, o)}.${f.path}", value: real_of(0.0, "number", ""), source: f.source.clone(), linked: [], owner: "freecad:object:${o.name}",
+                origin: .Other, attributes: [kit.doc.f("freecad_path", kit.doc.text(f.path))], path: f.path.clone(),
+            })
+        }
+    }
+}
+
+/// Replaces each run of characters that ids do not allow with one underscore.
+fn plain_path(path: str) -> str {
+    let d: [u8] = path
+    let made = std.bytes.Bytes.new()
+    let in_run = false
+    for b in d {
+        let kept = is_letter(b) || is_ascii_digit(b) || b == '_' || b == '.' || b == ':' || b == '-'
+        if kept { made.push_byte(b) } else if !in_run { made.push_byte('_') }
+        in_run = !kept
+    }
+    let out = made.view_of()
+    let from: u64 = 0
+    let end = out.len()
+    while from < end && out[from] == '_' { from += 1 }
+    while end > from && out[end - 1] == '_' { end -= 1 }
+    if from == end { "expression" } else { std.text.from_utf8_lossy(out[from..end]) }
+}
+
+fn param_node(move p: Param) -> kit.doc.Node {
+    let source = kit.doc.none()
+    if p.source.len() > 0 {
+        source = kit.doc.record("Expression", [kit.doc.f("source", kit.doc.text(p.source)), kit.doc.f("parameter_ids", text_tuple(p.linked)), kit.doc.f("language", kit.doc.text("freecad"))])
+    }
+    kit.doc.record("Parameter", [
+        kit.doc.f("id", kit.doc.text(p.id)), kit.doc.f("name", kit.doc.text(p.name)), kit.doc.f("value", quantity(p.value)), kit.doc.f("role", kit.doc.choice("ParameterRole", "driving")),
+        kit.doc.f("expression", move source), kit.doc.f("owner_id", kit.doc.text(p.owner)), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("attributes", kit.doc.Node.Dict(move p.attributes)),
+    ])
+}

@@ -57,7 +57,8 @@ def Fill(Missing: list[tuple[list[str], Path]], Seconds: float) -> int:
     """Run Python Kit for the missing results until the time is up. Returns how many are left."""
     Start = time.monotonic()
     while Missing and time.monotonic() - Start < Seconds:
-        Batch, Missing = Missing[:16], Missing[16:]
+        # Two at a time, so that a slow file cannot cost the results of many others.
+        Batch, Missing = Missing[:2], Missing[2:]
         with tempfile.TemporaryDirectory() as Name:
             for (_, Entry), Result in zip(Batch, RunPython([Args for Args, _ in Batch], Path(Name)), strict=True):
                 Store(Entry, Result)

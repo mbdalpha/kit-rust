@@ -1,0 +1,581 @@
+namespace kit.freecad.occ
+
+/// The text is not a shape Kit can turn into its own B-rep model.
+pub struct Broken {}
+
+const MAX_BYTES: u64 = 134217728
+const MAX_GEOMETRY: i64 = 300000
+const MAX_SHAPES: i64 = 500000
+const MAX_TOKENS: u64 = 12000000
+const SMALLEST: f64 = 2.2250738585072014e-308
+
+@derive(Copy)
+struct Ref { sign: u8, record: u64, place: u64 }
+
+@derive(Copy)
+struct Curve { circle: bool, index: u64, origin: kit.freecad.V3, axis: kit.freecad.V3, side: kit.freecad.V3, radius: f64 }
+
+@derive(Copy)
+struct Surface { cylinder: bool, index: u64, origin: kit.freecad.V3, normal: kit.freecad.V3, side: kit.freecad.V3, up: kit.freecad.V3, radius: f64 }
+
+@derive(Copy)
+enum Kind { Vertex, Edge, Wire, Face, Shell, Solid, Compound }
+
+/// One shape. `carrier` is the curve of an edge or the surface of a face.
+struct Record { kind: Kind, closed: bool, kids: Vec<Ref>, tolerance: f64, point: kit.freecad.V3, carrier: u64, from: f64, to: f64, natural: bool, place: u64 }
+
+const ORIGIN: kit.freecad.V3 = kit.freecad.V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+struct Tokens { at: u64, count: u64 }
+
+fn is_blank(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13) }
+
+fn Tokens.skip(mut t: Tokens, d: [u8]) { while t.at < d.len() && is_blank(d[t.at]) { t.at += 1 } }
+
+fn Tokens.take(mut t: Tokens, d: [u8]) -> [u8] from { d } fails { Broken } {
+    t.skip(d)
+    let from = t.at
+    while t.at < d.len() && !is_blank(d[t.at]) { t.at += 1 }
+    t.count += 1
+    if t.at == from || t.at - from > 128 || t.count > MAX_TOKENS { fail Broken {} }
+    d[from..t.at]
+}
+
+fn Tokens.expect(mut t: Tokens, d: [u8], word: [u8]) fails { Broken } { if !std.bytes.eq(t.take(d)?, word) { fail Broken {} } }
+
+fn whole(token: [u8]) -> i64 fails { Broken } {
+    let from: u64 = if token.len() > 0 && (token[0] == '-' || token[0] == '+') { 1 } else { 0 }
+    if token.len() == from { fail Broken {} }
+    let value: i64 = 0
+    for b in token[from..] {
+        if b < '0' || b > '9' { fail Broken {} }
+        if value < 1000000000000 { value = value * 10 + (b - '0').to_i64() }
+    }
+    if token[0] == '-' { -value } else { value }
+}
+
+fn Tokens.int(mut t: Tokens, d: [u8], low: i64, high: i64) -> i64 fails { Broken } {
+    let value = whole(t.take(d)?)?
+    if value < low || value > high { fail Broken {} }
+    value
+}
+
+fn Tokens.index(mut t: Tokens, d: [u8], low: i64, high: i64) -> u64 fails { Broken } { t.int(d, low, high)?.to_u64() }
+
+fn Tokens.real(mut t: Tokens, d: [u8]) -> f64 fails { Broken } {
+    let token = t.take(d)?
+    if token.len() > 30 { fail Broken {} }
+    let value = 0.0f64
+    if std.bytes.find_byte(token, 0, token.len(), '_') == token.len() {
+        value = std.num.parse_f64_bytes(token) catch { _ => fail Broken {} }
+    } else {
+        let text = std.text.from_utf8_slice(token) catch { _ => fail Broken {} }
+        let read = kit.freecad.text.float(text) catch { _ => fail Broken {} }
+        let .Some(x) = read else { fail Broken {} }
+        value = x
+    }
+    if !value.is_finite() { fail Broken {} }
+    value
+}
+
+fn Tokens.vector(mut t: Tokens, d: [u8]) -> kit.freecad.V3 fails { Broken } {
+    let x = t.real(d)?
+    let y = t.real(d)?
+    let z = t.real(d)?
+    kit.freecad.V3 { x, y, z }
+}
+
+fn Tokens.reals(mut t: Tokens, d: [u8], count: i64) fails { Broken } {
+    if count < 0 || count > MAX_GEOMETRY { fail Broken {} }
+    for _ in 0..count { let _ = t.real(d)? }
+}
+
+fn Tokens.table(mut t: Tokens, d: [u8], name: [u8], most: i64) -> i64 fails { Broken } {
+    t.expect(d, name)?
+    t.int(d, 0, most)?
+}
+
+/// `math.isclose`.
+fn is_close(a: f64, b: f64, relative: f64, absolute: f64) -> bool {
+    if a == b { return true }
+    let gap = (a - b).abs()
+    gap <= (relative * b).abs() || gap <= (relative * a).abs() || gap <= absolute
+}
+
+fn dot(a: kit.freecad.V3, b: kit.freecad.V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+fn is_unit(a: kit.freecad.V3) -> bool { is_close(dot(a, a).sqrt(), 1.0, 1e-10, 1e-10) }
+
+fn is_frame(n: kit.freecad.V3, x: kit.freecad.V3, y: kit.freecad.V3) -> bool {
+    let up = kit.freecad.V3 { x: n.y * x.z - n.z * x.y, y: n.z * x.x - n.x * x.z, z: n.x * x.y - n.y * x.x }
+    is_unit(n) && is_unit(x) && is_unit(y) && is_close(dot(n, x), 0.0, 1e-9, 1e-10) && is_close(dot(n, y), 0.0, 1e-9, 1e-10)
+        && is_close(dot(x, y), 0.0, 1e-9, 1e-10) && is_close(dot(up, y).abs(), 1.0, 1e-10, 1e-10)
+}
+
+fn skip_curve(mut t: Tokens, d: [u8], dimension: i64, depth: u64) fails { Broken } {
+    if depth > 64 { fail Broken {} }
+    let frame: i64 = if dimension == 2 { 6 } else { 12 }
+    match t.int(d, 1, 9)? {
+        1 => t.reals(d, dimension * 2)?,
+        2 | 4 => t.reals(d, frame + 1)?,
+        3 | 5 => t.reals(d, frame + 2)?,
+        6 => {
+            let width = dimension + t.int(d, 0, 1)?
+            t.reals(d, (t.int(d, 1, MAX_GEOMETRY - 1)? + 1) * width)?
+        }
+        7 => {
+            let width = dimension + t.int(d, 0, 1)?
+            let _ = t.int(d, 0, 1)?
+            let _ = t.int(d, 1, MAX_GEOMETRY)?
+            let poles = t.int(d, 2, MAX_GEOMETRY)?
+            let knots = t.int(d, 2, MAX_GEOMETRY)?
+            t.reals(d, poles * width)?
+            for _ in 0..knots {
+                let _ = t.real(d)?
+                let _ = t.int(d, 1, MAX_GEOMETRY)?
+            }
+        }
+        8 => {
+            t.reals(d, 2)?
+            skip_curve(mut t, d, dimension, depth + 1)?
+        }
+        _ => {
+            t.reals(d, if dimension == 3 { 4 } else { 1 })?
+            skip_curve(mut t, d, dimension, depth + 1)?
+        }
+    }
+}
+
+@derive(Copy)
+struct Power { datum: i64, power: i64 }
+
+/// Joins two location chains, cancelling neighbours that undo each other.
+fn join_chains(left: Vec<Power>, right: Vec<Power>) -> Vec<Power> fails { Broken } {
+    let out: Vec<Power> = []
+    for i in 0..right.len() + left.len() {
+        let p = if i < right.len() { right[i] } else { left[i - right.len()] }
+        if out.len() > 0 && out[out.len() - 1].datum == p.datum {
+            let sum = out[out.len() - 1].power + p.power
+            if sum < -2147483648 || sum > 2147483647 { fail Broken {} }
+            out.truncate(out.len() - 1)
+            if sum != 0 { out.push(Power { datum: p.datum, power: sum }) }
+        } else { out.push(p) }
+        if out.len().to_i64() > MAX_GEOMETRY { fail Broken {} }
+    }
+    move out
+}
+
+fn raise_chain(chain: Vec<Power>, power: i64) -> Vec<Power> fails { Broken } {
+    let factor: Vec<Power> = []
+    if power == 0 { return move factor }
+    if power < 0 {
+        let i = chain.len()
+        while i > 0 {
+            i -= 1
+            factor.push(Power { datum: chain[i].datum, power: -chain[i].power })
+        }
+    } else { factor = chain.clone() }
+    let left = power.abs()
+    let out: Vec<Power> = []
+    while left > 0 {
+        if left & 1 == 1 { out = join_chains(out, factor)? }
+        left = left / 2
+        if left > 0 { factor = join_chains(factor, factor)? }
+    }
+    move out
+}
+
+fn length3(a: f64, b: f64, c: f64) -> f64 { kit.freecad.sum([a * a, b * b, c * c]).sqrt() }
+fn sum3(a: f64, b: f64, c: f64) -> f64 { kit.freecad.sum([a, b, c]) }
+
+fn normalized(v: [f64; 3]) -> [f64; 3] fails { Broken } {
+    let size = length3(v[0], v[1], v[2])
+    if !size.is_finite() || size <= SMALLEST { fail Broken {} }
+    let out: [f64; 3] = [v[0] / size, v[1] / size, v[2] / size]
+    if !(out[0].is_finite() && out[1].is_finite() && out[2].is_finite()) { fail Broken {} }
+    out
+}
+
+fn orthogonal(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> [[f64; 3]; 3] fails { Broken } {
+    let x = normalized(a)?
+    let p = sum3(b[0] * x[0], b[1] * x[1], b[2] * x[2])
+    let y = normalized([b[0] - p * x[0], b[1] - p * x[1], b[2] - p * x[2]])?
+    let q = sum3(c[0] * x[0], c[1] * x[1], c[2] * x[2])
+    let r = sum3(c[0] * y[0], c[1] * y[1], c[2] * y[2])
+    let z = normalized([c[0] - q * x[0] - r * y[0], c[1] - q * x[1] - r * y[1], c[2] - q * x[2] - r * y[2]])?
+    [x, y, z]
+}
+
+fn determinant(m: Vec<f64>) -> f64 {
+    m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
+}
+
+fn read_matrix(mut t: Tokens, d: [u8]) -> Vec<f64> fails { Broken } {
+    let m: Vec<f64> = []
+    for _ in 0..12 { m.push(t.real(d)?) }
+    let det = determinant(m)
+    if !det.is_finite() || det.abs() < SMALLEST { fail Broken {} }
+    let scale = det.abs().pow(1.0 / 3.0)
+    if det < 0.0 { scale = -scale }
+    let c = orthogonal([m[0] / scale, m[4] / scale, m[8] / scale], [m[1] / scale, m[5] / scale, m[9] / scale], [m[2] / scale, m[6] / scale, m[10] / scale])?
+    let _ = orthogonal([c[0][0], c[1][0], c[2][0]], [c[0][1], c[1][1], c[2][1]], [c[0][2], c[1][2], c[2][2]])?
+    move m
+}
+
+fn identity() -> Vec<f64> { [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+
+fn check_finite(m: Vec<f64>) fails { Broken } { for x in m { if !x.is_finite() { fail Broken {} } } }
+
+fn product(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> fails { Broken } {
+    let out: Vec<f64> = []
+    for r in 0..3 {
+        for c in 0..3 { out.push(sum3(a[r * 4] * b[c], a[r * 4 + 1] * b[4 + c], a[r * 4 + 2] * b[8 + c])) }
+        out.push(a[r * 4 + 3] + sum3(a[r * 4] * b[3], a[r * 4 + 1] * b[7], a[r * 4 + 2] * b[11]))
+    }
+    check_finite(out)?
+    move out
+}
+
+fn inverse(m: Vec<f64>) -> Vec<f64> fails { Broken } {
+    let det = determinant(m)
+    if !det.is_finite() || det.abs() < SMALLEST { fail Broken {} }
+    let r: [f64; 9] = [
+        (m[5] * m[10] - m[6] * m[9]) / det, (m[2] * m[9] - m[1] * m[10]) / det, (m[1] * m[6] - m[2] * m[5]) / det,
+        (m[6] * m[8] - m[4] * m[10]) / det, (m[0] * m[10] - m[2] * m[8]) / det, (m[2] * m[4] - m[0] * m[6]) / det,
+        (m[4] * m[9] - m[5] * m[8]) / det, (m[1] * m[8] - m[0] * m[9]) / det, (m[0] * m[5] - m[1] * m[4]) / det,
+    ]
+    let out: Vec<f64> = []
+    for k in 0..3 {
+        out.push(r[k * 3])
+        out.push(r[k * 3 + 1])
+        out.push(r[k * 3 + 2])
+        out.push(-(r[k * 3] * m[3] + r[k * 3 + 1] * m[7] + r[k * 3 + 2] * m[11]))
+    }
+    check_finite(out)?
+    move out
+}
+
+fn raise_matrix(m: Vec<f64>, power: i64) -> Vec<f64> fails { Broken } {
+    let factor = if power < 0 { inverse(m)? } else { m.clone() }
+    let left = power.abs()
+    let out = identity()
+    while left > 0 {
+        if left & 1 == 1 { out = product(out, factor)? }
+        left = left / 2
+        if left > 0 { factor = product(factor, factor)? }
+    }
+    move out
+}
+
+fn chain_key(chain: Vec<Power>) -> str {
+    let key = ""
+    for p in chain { key.push("${p.datum}^${p.power} ") }
+    move key
+}
+
+fn read_locations(mut t: Tokens, d: [u8]) -> Vec<Vec<f64>> fails { Broken } {
+    let count = t.table(d, b"Locations", MAX_GEOMETRY)?
+    let chains: Vec<Vec<Power>> = []
+    let direct: Map<i64, Vec<f64>> = Map.new()
+    let matrices: Vec<Vec<f64>> = []
+    let seen: Set<str> = Set.new()
+    for i in 1..=count {
+        let chain: Vec<Power> = []
+        if t.int(d, 1, 2)? == 1 {
+            direct.insert(i, read_matrix(mut t, d)?)
+            chain.push(Power { datum: i, power: 1 })
+        } else {
+            let known = chains.len().to_i64()
+            let at = t.int(d, 0, known)?
+            while at != 0 {
+                let power = t.int(d, -MAX_SHAPES, MAX_SHAPES)?
+                chain = join_chains(raise_chain(chains[at.to_u64() - 1], power)?, chain)?
+                at = t.int(d, 0, known)?
+            }
+        }
+        if chain.len() == 0 || !seen.insert(chain_key(chain)) { fail Broken {} }
+        let matrix = identity()
+        for p in chain {
+            let .Some(base) = direct.get_view(p.datum) else { fail Broken {} }
+            matrix = product(matrix, raise_matrix(base, p.power)?)?
+        }
+        matrices.push(move matrix)
+        chains.push(move chain)
+    }
+    move matrices
+}
+
+/// The uniform scale of a location, or a failure when it skews, mirrors or stretches.
+fn scale_of(m: Vec<f64>) -> f64 fails { Broken } {
+    let a = length3(m[0], m[4], m[8])
+    let b = length3(m[1], m[5], m[9])
+    let c = length3(m[2], m[6], m[10])
+    for size in [a, b, c] { if !size.is_finite() || size <= SMALLEST { fail Broken {} } }
+    if !is_close(a, b, 1e-10, 1e-12) || !is_close(a, c, 1e-10, 1e-12) { fail Broken {} }
+    let limit = 1e-10 * a * a
+    if !is_close(sum3(m[0] * m[1], m[4] * m[5], m[8] * m[9]), 0.0, 0.0, limit) || !is_close(sum3(m[0] * m[2], m[4] * m[6], m[8] * m[10]), 0.0, 0.0, limit)
+        || !is_close(sum3(m[1] * m[2], m[5] * m[6], m[9] * m[10]), 0.0, 0.0, limit) || determinant(m) <= 0.0 { fail Broken {} }
+    a
+}
+
+fn move_point(m: Vec<f64>, p: kit.freecad.V3) -> kit.freecad.V3 {
+    kit.freecad.V3 {
+        x: m[3] + sum3(m[0] * p.x, m[1] * p.y, m[2] * p.z),
+        y: m[7] + sum3(m[4] * p.x, m[5] * p.y, m[6] * p.z),
+        z: m[11] + sum3(m[8] * p.x, m[9] * p.y, m[10] * p.z),
+    }
+}
+
+fn turn(m: Vec<f64>, p: kit.freecad.V3) -> kit.freecad.V3 fails { Broken } {
+    let v = normalized([sum3(m[0] * p.x, m[1] * p.y, m[2] * p.z), sum3(m[4] * p.x, m[5] * p.y, m[6] * p.z), sum3(m[8] * p.x, m[9] * p.y, m[10] * p.z)])?
+    kit.freecad.V3 { x: v[0], y: v[1], z: v[2] }
+}
+
+fn read_curves(mut t: Tokens, d: [u8]) -> Vec<Curve> fails { Broken } {
+    let curves: Vec<Curve> = []
+    for i in 1..=t.table(d, b"Curves", MAX_GEOMETRY)? {
+        let kind = t.int(d, 1, 9)?
+        if kind > 2 { fail Broken {} }
+        let c = Curve { circle: kind == 2, index: i.to_u64(), origin: t.vector(d)?, axis: t.vector(d)?, side: ORIGIN, radius: 1.0 }
+        if c.circle {
+            c.side = t.vector(d)?
+            let up = t.vector(d)?
+            c.radius = t.real(d)?
+            if !is_frame(c.axis, c.side, up) || c.radius <= 0.0 { fail Broken {} }
+        } else if !is_unit(c.axis) { fail Broken {} }
+        curves.push(c)
+    }
+    move curves
+}
+
+fn read_surfaces(mut t: Tokens, d: [u8]) -> Vec<Surface> fails { Broken } {
+    let surfaces: Vec<Surface> = []
+    for i in 1..=t.table(d, b"Surfaces", MAX_GEOMETRY)? {
+        let kind = t.int(d, 1, 11)?
+        if kind > 2 { fail Broken {} }
+        let s = Surface { cylinder: kind == 2, index: i.to_u64(), origin: t.vector(d)?, normal: t.vector(d)?, side: t.vector(d)?, up: t.vector(d)?, radius: 1.0 }
+        if !is_frame(s.normal, s.side, s.up) { fail Broken {} }
+        if s.cylinder {
+            s.radius = t.real(d)?
+            if s.radius <= 0.0 { fail Broken {} }
+        }
+        surfaces.push(s)
+    }
+    move surfaces
+}
+
+/// Sizes of the tables that shapes may point into.
+@derive(Copy)
+struct Limits { shapes: i64, curves: i64, flat_curves: i64, surfaces: i64, places: i64 }
+
+fn read_vertex(mut t: Tokens, d: [u8], mut r: Record) fails { Broken } {
+    r.tolerance = t.real(d)?
+    r.point = t.vector(d)?
+    if r.tolerance < 0.0 { fail Broken {} }
+    while true {
+        let parameter = t.real(d)?
+        let form = t.int(d, 0, 3)?
+        if form == 0 {
+            if parameter != 0.0 { fail Broken {} }
+            return
+        }
+        if form == 3 { let _ = t.real(d)? }
+        let _ = t.int(d, 1, MAX_GEOMETRY)?
+        if form == 2 { let _ = t.int(d, 1, MAX_GEOMETRY)? }
+        let _ = t.int(d, 0, 0)?
+    }
+}
+
+fn is_continuity(token: [u8]) -> bool {
+    for name in [b"C0", b"G1", b"C1", b"G2", b"C2", b"C3", b"CN"] { if std.bytes.eq(token, name) { return true } }
+    false
+}
+
+/// Reads a curve index with its continuity, which may be glued to it.
+fn skip_continuity(mut t: Tokens, d: [u8], count: i64) fails { Broken } {
+    let token = t.take(d)?
+    let glued = token.len() > 2 && is_continuity(token[token.len() - 2..])
+    if glued && (token[0] < '1' || token[0] > '9') { fail Broken {} }
+    let index = whole(if glued { token[..token.len() - 2] } else { token })?
+    if index < 1 || index > count { fail Broken {} }
+    if !glued && !is_continuity(t.take(d)?) { fail Broken {} }
+}
+
+fn read_edge(mut t: Tokens, d: [u8], n: Limits, mut r: Record) fails { Broken } {
+    r.tolerance = t.real(d)?
+    let _ = t.int(d, 0, 1)?
+    let _ = t.int(d, 0, 1)?
+    if t.int(d, 0, 1)? == 1 || r.tolerance < 0.0 { fail Broken {} }
+    let curves: u64 = 0
+    while true {
+        let form = t.int(d, 0, 7)?
+        if form == 0 { break }
+        if form > 3 { fail Broken {} }
+        if form == 1 {
+            r.carrier = t.index(d, 1, n.curves)?
+            r.place = t.index(d, 0, n.places)?
+            r.from = t.real(d)?
+            r.to = t.real(d)?
+            curves += 1
+            continue
+        }
+        let _ = t.int(d, 1, n.flat_curves)?
+        if form == 3 { skip_continuity(mut t, d, n.flat_curves)? }
+        let _ = t.int(d, 1, n.surfaces)?
+        let _ = t.int(d, 0, n.places)?
+        t.reals(d, 2)?
+    }
+    if curves != 1 { fail Broken {} }
+}
+
+fn read_ref(mut t: Tokens, d: [u8], n: Limits) -> Option<Ref> fails { Broken } {
+    let token = t.take(d)?
+    if token.len() == 1 && token[0] == '*' { return .None }
+    let sign = token[0]
+    if token.len() < 2 || !(sign == '+' || sign == '-' || sign == 'i' || sign == 'e') { fail Broken {} }
+    let record = whole(token[1..])?
+    if record < 1 || record > n.shapes { fail Broken {} }
+    .Some(Ref { sign, record: record.to_u64(), place: t.index(d, 0, n.places)? })
+}
+
+fn blank(kind: Kind) -> Record { Record { kind, closed: false, kids: [], tolerance: 0.0, point: ORIGIN, carrier: 0, from: 0.0, to: 0.0, natural: false, place: 0 } }
+
+fn read_record(mut t: Tokens, d: [u8], n: Limits, number: u64) -> Record fails { Broken } {
+    let token = t.take(d)?
+    let names: [([u8], Kind); 8] = [
+        (b"Ve", .Vertex), (b"Ed", .Edge), (b"Wi", .Wire), (b"Fa", .Face), (b"Sh", .Shell), (b"So", .Solid), (b"CS", .Compound), (b"Co", .Compound),
+    ]
+    let found: Option<Kind> = .None
+    for pair in names { if std.bytes.eq(token, pair.0) { found = .Some(pair.1) } }
+    let .Some(kind) = found else { fail Broken {} }
+    let r = blank(kind)
+    if kind is .Vertex { read_vertex(mut t, d, mut r)? }
+    if kind is .Edge { read_edge(mut t, d, n, mut r)? }
+    if kind is .Face {
+        r.natural = t.int(d, 0, 1)? == 1
+        r.tolerance = t.real(d)?
+        r.carrier = t.index(d, 1, n.surfaces)?
+        r.place = t.index(d, 0, n.places)?
+        if r.tolerance < 0.0 { fail Broken {} }
+    }
+    let flags = t.take(d)?
+    if flags.len() != 7 { fail Broken {} }
+    for b in flags { if b != '0' && b != '1' { fail Broken {} } }
+    r.closed = flags[4] == '1'
+    while read_ref(mut t, d, n)? is .Some(kid) {
+        if kid.record <= number { fail Broken {} }
+        r.kids.push(kid)
+    }
+    move r
+}
+
+/// Records lie at their number. Entry 0 is unused.
+struct Shape { curves: Vec<Curve>, surfaces: Vec<Surface>, records: Vec<Record>, places: Vec<Vec<f64>>, root: Ref }
+
+fn read_shape(d: [u8]) -> Shape fails { Broken } {
+    let t = Tokens { at: 0, count: 0 }
+    let first = t.take(d)?
+    if std.bytes.eq(first, b"DBRep_DrawableShape") { first = t.take(d)? }
+    if !std.bytes.eq(first, b"CASCADE") { fail Broken {} }
+    for word in ["Topology", "V1,", "(c)", "Matra-Datavision"] { t.expect(d, word)? }
+    let places = read_locations(mut t, d)?
+    let flat = t.table(d, b"Curve2ds", MAX_GEOMETRY)?
+    for _ in 0..flat { skip_curve(mut t, d, 2, 0)? }
+    let curves = read_curves(mut t, d)?
+    let _ = t.table(d, b"Polygon3D", 0)?
+    let _ = t.table(d, b"PolygonOnTriangulations", 0)?
+    let surfaces = read_surfaces(mut t, d)?
+    let _ = t.table(d, b"Triangulations", 0)?
+    let shapes = t.table(d, b"TShapes", MAX_SHAPES)?
+    if shapes == 0 { fail Broken {} }
+    let n = Limits { shapes, curves: curves.len().to_i64(), flat_curves: flat, surfaces: surfaces.len().to_i64(), places: places.len().to_i64() }
+    let stored: Vec<Record> = []
+    for i in 0..shapes { stored.push(read_record(mut t, d, n, (shapes - i).to_u64())?) }
+    let .Some(root) = read_ref(mut t, d, n)? else { fail Broken {} }
+    t.skip(d)
+    if root.sign != '+' || t.at != d.len() { fail Broken {} }
+    let records: Vec<Record> = [blank(.Vertex)]
+    while stored.len() > 0 { records.push(stored.pop() catch { _ => fail Broken {} }) }
+    Shape { curves: move curves, surfaces: move surfaces, records: move records, places: move places, root }
+}
+
+struct Placer { out: Shape, records: Map<Vec<u64>, u64>, curves: Map<Vec<u64>, u64>, surfaces: Map<Vec<u64>, u64> }
+
+fn place_key(index: u64, m: Vec<f64>) -> Vec<u64> {
+    let key: Vec<u64> = [index]
+    for x in m { key.push(if x == 0.0 { 0 } else { x.to_bits() }) }
+    move key
+}
+
+fn Shape.place(s: Shape, index: u64) -> Vec<f64> { if index == 0 { identity() } else { s.places[index - 1].clone() } }
+
+fn Placer.curve(mut p: Placer, s: Shape, index: u64, m: Vec<f64>) -> u64 fails { Broken } {
+    let key = place_key(index, m)
+    if p.curves.get_view(key) is .Some(i) { return i.to_owned() }
+    let c = s.curves[index - 1]
+    c.origin = move_point(m, c.origin)
+    c.axis = turn(m, c.axis)?
+    if c.circle {
+        c.side = turn(m, c.side)?
+        c.radius = c.radius * scale_of(m)?
+    }
+    p.out.curves.push(c)
+    let placed = p.out.curves.len()
+    p.curves.insert(move key, placed)
+    placed
+}
+
+fn Placer.surface(mut p: Placer, s: Shape, index: u64, m: Vec<f64>) -> u64 fails { Broken } {
+    let key = place_key(index, m)
+    if p.surfaces.get_view(key) is .Some(i) { return i.to_owned() }
+    let c = s.surfaces[index - 1]
+    c.origin = move_point(m, c.origin)
+    c.normal = turn(m, c.normal)?
+    c.side = turn(m, c.side)?
+    if c.cylinder { c.radius = c.radius * scale_of(m)? }
+    p.out.surfaces.push(c)
+    let placed = p.out.surfaces.len()
+    p.surfaces.insert(move key, placed)
+    placed
+}
+
+fn Placer.record(mut p: Placer, s: Shape, index: u64, m: Vec<f64>) -> u64 fails { Broken } {
+    let key = place_key(index, m)
+    if p.records.get_view(key) is .Some(i) { return i.to_owned() }
+    if p.out.records.len() > MAX_SHAPES.to_u64() { fail Broken {} }
+    let source: view Record = s.records[index]
+    let r = blank(source.kind)
+    r.closed = source.closed
+    r.natural = source.natural
+    for kid in source.kids { r.kids.push(Ref { sign: kid.sign, record: p.record(s, kid.record, product(s.place(kid.place), m)?)?, place: 0 }) }
+    let scale = scale_of(m)?
+    r.tolerance = source.tolerance * scale
+    if source.kind is .Vertex { r.point = move_point(m, source.point) }
+    if source.kind is .Edge {
+        let at = product(s.place(source.place), m)?
+        let stretch = if s.curves[source.carrier - 1].circle { 1.0 } else { scale_of(at)? }
+        r.carrier = p.curve(s, source.carrier, at)?
+        r.from = source.from * stretch
+        r.to = source.to * stretch
+    }
+    if source.kind is .Face { r.carrier = p.surface(s, source.carrier, product(s.place(source.place), m)?)? }
+    p.out.records.push(move r)
+    let placed = p.out.records.len() - 1
+    p.records.insert(move key, placed)
+    placed
+}
+
+/// Applies every location, so that each placed shape has a record of its own.
+fn apply_places(move s: Shape) -> Shape fails { Broken } {
+    let used = s.root.place != 0
+    for r in s.records {
+        if r.place != 0 { used = true }
+        for kid in r.kids { if kid.place != 0 { used = true } }
+    }
+    if !used { return move s }
+    let out = Shape { curves: [], surfaces: [], records: [blank(.Vertex)], places: [], root: s.root }
+    let p = Placer { out: move out, records: Map.new(), curves: Map.new(), surfaces: Map.new() }
+    let index = p.record(s, s.root.record, s.place(s.root.place))?
+    p.out.root = Ref { sign: s.root.sign, record: index, place: 0 }
+    move p.out
+}
