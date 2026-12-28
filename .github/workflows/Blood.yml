@@ -16,6 +16,8 @@ concurrency:
 env:
   BLOOD_VERSION: 0.0.25
   BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+  PYTHON_VERSION: 3.14.11
+  KIT_PARITY_CACHE: /home/runner/parity
 
 jobs:
   Parity:
@@ -29,22 +31,51 @@ jobs:
           filter: blob:none
           sparse-checkout: |
             blood
-            src
-            Cli
             tools/BloodParity
             re/catia/examples
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      # Every key below names git trees, so it changes with any file that can change the result.
+      - name: Identify the inputs
+        id: key
+        run: |
+          set -euo pipefail
+          tools=$(git rev-parse HEAD:.github/workflows/Blood.yml HEAD:tools/BloodParity HEAD:re/catia/examples)
+          python=$(git rev-parse HEAD:src HEAD:Cli HEAD:pyproject.toml HEAD:uv.lock)
+          blood=$(git rev-parse HEAD:.github/workflows/Blood.yml HEAD:blood)
+          hash() { printf '%s\n' "$@" | sha256sum | cut -d ' ' -f 1; }
+          {
+            echo "binary=kit-blood-$(hash "$blood" "$ImageOS")"
+            echo "python=parity-python-$(hash "$python" "$tools" "$ImageOS")"
+            echo "passed=parity-passed-$(hash "$blood" "$python" "$tools" "$ImageOS" "$ImageVersion")"
+          } >> "$GITHUB_OUTPUT"
+          echo "KIT_SOURCE_HASH=$(hash "$python" "$PYTHON_VERSION")" >> "$GITHUB_ENV"
+
+      - name: Look for an earlier pass of the same inputs
+        id: passed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/parity-passed
+          key: ${{ steps.key.outputs.passed }}
+          lookup-only: true
+
+      - name: Restore the checked Blood build
+        id: binary
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/kit-blood
+          key: ${{ steps.key.outputs.binary }}
 
       - name: Cache Blood
         id: blood
+        if: steps.passed.outputs.cache-hit != 'true' && steps.binary.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/blood-toolchain
           key: blood-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
 
       - name: Install Blood
-        if: steps.blood.outputs.cache-hit != 'true'
+        if: steps.passed.outputs.cache-hit != 'true' && steps.binary.outputs.cache-hit != 'true' && steps.blood.outputs.cache-hit != 'true'
         run: |
           curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
@@ -52,19 +83,62 @@ jobs:
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C ~/blood-toolchain
 
       - name: Check, test and build
+        if: steps.passed.outputs.cache-hit != 'true' && steps.binary.outputs.cache-hit != 'true'
         working-directory: blood
         run: |
           PATH="$(dirname "$(find ~/blood-toolchain -name blood -type f -perm -u+x | head -1)"):$PATH"
           blood check
           blood test
-          blood build -o "$RUNNER_TEMP/kit-blood"
+          blood build -o ~/kit-blood
+
+      - name: Keep the checked Blood build
+        if: steps.passed.outputs.cache-hit != 'true' && steps.binary.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/kit-blood
+          key: ${{ steps.key.outputs.binary }}
+
+      - name: Restore the Python results
+        id: python
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/parity
+          key: ${{ steps.key.outputs.python }}
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        if: steps.passed.outputs.cache-hit != 'true' && steps.python.outputs.cache-hit != 'true'
+
+      - name: Install Python Kit
+        if: steps.passed.outputs.cache-hit != 'true' && steps.python.outputs.cache-hit != 'true'
+        run: |
+          git sparse-checkout add src Cli
+          uv sync --frozen --no-dev --no-editable --python "$PYTHON_VERSION"
 
       - name: Compare with Python Kit
+        if: steps.passed.outputs.cache-hit != 'true'
+        env:
+          HasResults: ${{ steps.python.outputs.cache-hit }}
         run: |
-          uv venv --python 3.14 "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv/bin/python" .
-          "$RUNNER_TEMP/venv/bin/python" tools/BloodParity/CompareCli.py "$RUNNER_TEMP/venv/bin/kit" "$RUNNER_TEMP/kit-blood"
+          python=.venv/bin/python kit=.venv/bin/kit
+          if [ "$HasResults" = true ]; then python=python3 kit=-; fi
+          "$python" tools/BloodParity/CompareCli.py "$kit" ~/kit-blood
+          "$python" tools/BloodParity/CompareDecode.py "$kit" ~/kit-blood re/catia/examples
 
-      - name: Compare decoding with Python Kit
-        run: |
-          "$RUNNER_TEMP/venv/bin/python" tools/BloodParity/CompareDecode.py "$RUNNER_TEMP/venv/bin/kit" "$RUNNER_TEMP/kit-blood" re/catia/examples
+      - name: Keep the Python results
+        if: steps.passed.outputs.cache-hit != 'true' && steps.python.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/parity
+          key: ${{ steps.key.outputs.python }}
+
+      - name: Record the pass
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: date --utc --iso-8601=seconds > ~/parity-passed
+
+      - name: Keep the pass
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/parity-passed
+          key: ${{ steps.key.outputs.passed }}

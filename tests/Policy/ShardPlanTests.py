@@ -53,9 +53,9 @@ import os
 def test_listing():
     assert "one.txt" in os.listdir(os.path.join(os.path.dirname(__file__), "cases"))
 === test_process.py
-import subprocess, sys
+import subprocess
 def test_process():
-    subprocess.run([sys.executable, "-c", "pass"], check=True)
+    subprocess.run(["git", "--version"], check=True)
 === test_plain.py
 import pytest
 def test_plain():

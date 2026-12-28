@@ -87,13 +87,14 @@ The startup inventory seeds its ETag; unchanged polls use the 30-second interval
 The existing 100-candidate budget brake and rate-limit waits can extend detection latency.
 
 Gitleaks distributes the selected commit and every ancestor across eight workers.
+Both history scanners [skip commits that an accepted ancestor candidate scanned](Documentation/Changes/Ci/QueueHistoryRecords.md) with the same scanner and settings.
 TruffleHog assigns the two generated board files, other documentation, source and all remaining eligible paths to five workers.
 Each worker keeps the existing path exclusions and revision scope.
 [Disable self-updates](Documentation/Gotchas/Ci/Audits/TrufflehogUpdates.md) to use the verified scanner archive.
 The queue requires both scanner matrices and both named results.
 Gitleaks classifies one reviewed standards SHA-256 as public data only at its exact workflow path.
 Real scanner probes require detection for that value in another file and for an unknown value at the allowed path.
-The complete history scan and upstream detector rules remain enabled.
+Complete history coverage and upstream detector rules remain enabled.
 See [attribution queue repairs](Documentation/Changes/Ci/AttributionQueueRepair.md).
 
 The [breaking change label check](Documentation/Changes/BreakingChangeLabelChecks.md)
@@ -194,6 +195,7 @@ PR-only checks have explicit deferred contexts on the candidate.
 The pytest suite runs as [runtime-planned shards](Documentation/Changes/ShardedTestSuite.md).
 `Test suite / Plan` collects the candidate's tests and sizes the shard matrix.
 The plan [reuses verified results](Documentation/Changes/QueueTestReuse.md) of test modules whose recorded files and folders did not change since an accepted ancestor candidate.
+The record includes the files that [Python child processes](Documentation/Changes/Ci/QueueHistoryRecords.md) read.
 Every other collected test runs in a shard.
 Manual audits and the original count-based plan allow up to 1,200 tests per Linux shard.
 Measured Linux durations can request additional shards with a 256-shard runtime budget.

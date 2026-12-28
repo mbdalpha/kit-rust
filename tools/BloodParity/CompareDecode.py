@@ -10,11 +10,10 @@ When Python Kit crashes with a traceback, Blood Kit must refuse with exit code 7
 """
 
 import sys
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
-from PythonKit import RunCase, RunPython
+from PythonKit import CaseFolder, RunCase, RunReference
 
 KSuffixes = {".catpart", ".catproduct"}
 KNotPorted = 70
@@ -149,21 +148,16 @@ def Describe(Want: bytes, Got: bytes) -> str:
 def MainEntry() -> int:
     Python, Blood = sys.argv[1:3]
     Files = [Item.absolute() for Item in FindFiles(sys.argv[3:])]
-    with tempfile.TemporaryDirectory() as Name:
-        Folder = Path(Name).resolve()
-        for Part in ("damaged", "assemblies", "python"):
+    with CaseFolder("decode") as Folder:
+        for Part in ("damaged", "assemblies"):
             (Folder / Part).mkdir()
         Sample = min((Item for Item in Files if Item.suffix == ".CATPart"), key=lambda Item: Item.stat().st_size)
         Damaged = list(DamagedCases(Sample, Folder / "damaged"))
         Cases = Damaged + KUsageCases + [[str(Item)] for Item in Files]
         Cases += AssemblyCases(Files, Folder / "assemblies")
-        Wanted = RunPython([["decode", *Args] for Args in Cases], Folder / "python")
         Checked = [0, 9, len(Damaged), len(Damaged) + len(KUsageCases)]
-        Failures = Refused = 0
-        for Index in Checked:
-            if RunCase(Python, ["decode", *Cases[Index]]) != Wanted[Index]:
-                Failures += 1
-                print("FORK DIFFERS", Cases[Index])
+        Wanted, Failures = RunReference(Python, [["decode", *Args] for Args in Cases], Checked, Folder, Files)
+        Refused = 0
         for Args, Want in zip(Cases, Wanted, strict=True):
             Got = RunCase(Blood, ["decode", *Args])
             if Got == Want:

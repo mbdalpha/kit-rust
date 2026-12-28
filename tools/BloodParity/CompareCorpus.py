@@ -22,17 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from CompareDecode import Describe
-from PythonKit import KResult, RunCase, RunPython
-
-KRoot = Path(__file__).resolve().parents[2]
-
-
-def SourceHash() -> str:
-    Digest = hashlib.sha256()
-    for Folder in ("src", "Cli"):
-        for Item in sorted((KRoot / Folder).rglob("*.py")):
-            Digest.update(str(Item.relative_to(KRoot)).encode() + b"\0" + Item.read_bytes())
-    return Digest.hexdigest()
+from PythonKit import KResult, RunCase, RunPython, SourceHash
 
 
 def Arguments(Pattern: str, Item: Path) -> list[str]:

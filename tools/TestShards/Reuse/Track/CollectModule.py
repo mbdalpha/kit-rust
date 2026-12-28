@@ -6,6 +6,7 @@ from collections.abc import Generator
 import pytest as Pytest
 
 from tools.TestShards.Reuse.Track.ActiveTrackers import KActiveTrackers
+from tools.TestShards.Reuse.Track.EnterModuleMut import EnterModuleMut
 from tools.TestShards.Reuse.Track.LocateFile import LocateFile
 
 
@@ -15,8 +16,10 @@ def CollectModule(Collector: Pytest.Collector) -> Generator[None, object, object
     if State is None or not isinstance(Collector, Pytest.Module):
         return (yield)
     Previous = State.Current
-    State.Current = LocateFile(State.RootText, OsLib.path.abspath(Collector.path))
+    EnterModuleMut(
+        State, LocateFile(State.RootText, OsLib.path.abspath(Collector.path))
+    )
     try:
         return (yield)
     finally:
-        State.Current = Previous
+        EnterModuleMut(State, Previous)

@@ -7,6 +7,7 @@ from typing import cast as CastValue
 
 import pytest as Pytest
 
+from tools.TestShards.Reuse.Child.MergeKidsMut import MergeKidsMut
 from tools.TestShards.Reuse.Track.ActiveTrackers import KActiveTrackers
 from tools.TestShards.Reuse.Track.WriteDeps import WriteDeps
 
@@ -26,6 +27,7 @@ def FinishSession(SessionInfo: Pytest.Session) -> None:
         if isinstance(WorkerInput, dict)
         else None
     )
+    MergeKidsMut(State)
     if isinstance(OutDir, str):
         WriteDeps(
             State, FilePath(OutDir), WorkerId if isinstance(WorkerId, str) else "main"

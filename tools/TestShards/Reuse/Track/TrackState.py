@@ -13,6 +13,7 @@ class TrackState:
     RootText: str
     ImportFunc: ForwardCall
     ModuleFunc: ForwardCall
+    ChildDir: str = ""
     Current: str | None = None
     Active: bool = True
     Failures: int = 0

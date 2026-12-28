@@ -271,37 +271,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mapfile -t Candidates < <(
-            gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=TestCache&per_page=100" --jq '
-              [
-                .artifacts[]
-                | select(.expired | not)
-                | select((.workflow_run.head_branch // "") | startswith("gh-readonly-queue/"))
-                | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
-              ]
-              | sort_by(.created_at)
-              | reverse
-              | .[:20][]
-              | "\(.workflow_run.id) \(.workflow_run.head_sha)"
-            '
-          )
-          for Candidate in "${Candidates[@]}"; do
-            read -r RunId RunSha <<< "$Candidate"
-            RunSource="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RunId}" --jq '"\(.event) \(.path)"')"
-            if [ "$RunSource" != "merge_group .github/workflows/MergeQueue.yml" ]; then
-              continue
-            fi
-            Ancestry="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${RunSha}...${GITHUB_SHA}?per_page=1" --jq .status)"
-            if [ "$Ancestry" != "ahead" ] && [ "$Ancestry" != "identical" ]; then
-              continue
-            fi
-            gh run download "$RunId" --repo "$GITHUB_REPOSITORY" --name TestCache --dir "${RUNNER_TEMP}/TestCache"
-            echo "Test results can come from merge-group run ${RunId} at ancestor ${RunSha}" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          done
-          echo "No accepted ancestor recorded test results; every test runs" >> "$GITHUB_STEP_SUMMARY"
+        run: bash .github/scripts/Queue/FetchAncestor.sh TestCache "${RUNNER_TEMP}/TestCache"
 
       - name: Plan test shards
         id: plan
@@ -468,6 +438,9 @@ jobs:
             Groups+=(--group dev)
           fi
           uv sync --frozen --no-default-groups --extra dev "${Groups[@]}" --python 3.14 --compile-bytecode
+
+      - name: Let Python child processes report the files they read
+        run: uv run --no-sync --python 3.14 python -m tools.TestShards.Reuse.Child.InstallHook
 
       - name: Restore compiled repository bytecode
         id: bytecode
@@ -1398,17 +1371,42 @@ jobs:
           - group: shard-6
           - group: shard-7
           - group: shard-8
+    permissions:
+      actions: read # Reads the scan record that an accepted ancestor published.
+      contents: read
+    outputs:
+      key: ${{ steps.record.outputs.key }}
     env:
       ShardIndex: ${{ strategy.job-index }}
       ShardCount: ${{ strategy.job-total }}
     steps:
       - *AuditSource
-      - name: Checkout full repository
+      - name: Checkout the complete commit graph
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
           ref: ${{ env.AuditSha }}
+          sparse-checkout: .github
+
+      - name: Find the commits that an accepted ancestor already scanned
+        id: record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          Key="$(cat .github/config/Gitleaks.toml .gitleaksignore .github/scripts/History/*.sh .github/workflows/MergeQueue.yml | sha256sum | cut -d ' ' -f 1)"
+          echo "key=$Key" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            bash .github/scripts/Queue/FetchAncestor.sh GitleaksRecord "${RUNNER_TEMP}/Record" ||
+              echo "::warning::The scan record lookup failed; every commit is scanned"
+          fi
+          bash .github/scripts/History/ListCommits.sh "$Key" "${RUNNER_TEMP}/Record/Record.json" "${RUNNER_TEMP}/History"
+          if [ "$(wc -l < "${RUNNER_TEMP}/History")" -gt 200 ]; then
+            git config --unset remote.origin.partialclonefilter
+            git fetch --quiet --refetch origin "$AuditSha"
+          fi
 
       - *InstallGitleaks
 
@@ -1511,22 +1509,15 @@ jobs:
             test "$?" -eq 23
           fi
 
-      - name: Scan a disjoint share of all reachable commits
+      - name: Scan a disjoint share of all reachable unscanned commits
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$AuditSha"
           test "$(git rev-parse --is-shallow-repository)" = false
-          git rev-list HEAD | LC_ALL=C sort \
-            | awk -v Index="$ShardIndex" -v Count="$ShardCount" '(NR - 1) % Count == Index' > "$RUNNER_TEMP/Commits"
-          test -s "$RUNNER_TEMP/Commits"
-          mapfile -t Commits < "$RUNNER_TEMP/Commits"
-          echo "Scanning ${#Commits[@]} commits from $AuditSha" >> "$GITHUB_STEP_SUMMARY"
-          for ((Start=0; Start<${#Commits[@]}; Start+=512)); do
-            "${RUNNER_TEMP}/gitleaks" git \
-              --config .github/config/Gitleaks.toml \
-              --log-opts="--full-history --diff-filter=tuxdb --no-walk=unsorted ${Commits[*]:Start:512}" \
-              --redact --verbose .
-          done
+          awk -v Index="$ShardIndex" -v Count="$ShardCount" '(NR - 1) % Count == Index' \
+            "$RUNNER_TEMP/History" > "$RUNNER_TEMP/Commits"
+          echo "Scanning $(wc -l < "$RUNNER_TEMP/Commits") commits from $AuditSha" >> "$GITHUB_STEP_SUMMARY"
+          bash .github/scripts/History/ScanCommits.sh "${RUNNER_TEMP}/gitleaks" .github/config/Gitleaks.toml "$RUNNER_TEMP/Commits"
 
   gitleaks:
     needs: [admission, gitleaks-shard]
@@ -1539,6 +1530,22 @@ jobs:
         env:
           ShardResult: ${{ needs.gitleaks-shard.result }}
         run: test "$ShardResult" = success
+
+      - name: Record the scanned history
+        env:
+          Key: ${{ needs.gitleaks-shard.outputs.key }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/Record"
+          jq -n --arg Key "$Key" --arg Tip "$AuditSha" '{Version: 1, Key: $Key, Tip: $Tip}' > "${RUNNER_TEMP}/Record/Record.json"
+
+      - name: Publish the scan record for later candidates
+        if: github.event_name == 'merge_group'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GitleaksRecord
+          path: ${{ runner.temp }}/Record/Record.json
+          if-no-files-found: error
+          retention-days: 30
 
   grype:
     needs: admission
@@ -1735,17 +1742,22 @@ jobs:
           - group: documentation
           - group: source
           - group: remaining
+    permissions:
+      actions: read # Reads the scan record that an accepted ancestor published.
+      contents: read
     env:
       ShardIndex: ${{ strategy.job-index }}
       ShardCount: ${{ strategy.job-total }}
     steps:
       - *AuditSource
-      - name: Checkout full repository
+      - name: Checkout the complete commit graph
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
           ref: ${{ env.AuditSha }}
+          sparse-checkout: .github
 
       - name: Install pinned TruffleHog
         env:
@@ -1762,6 +1774,9 @@ jobs:
           chmod u+x "${RUNNER_TEMP}/trufflehog"
 
       - name: Run TruffleHog verified secret scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ShardGroup: ${{ matrix.group }}
         run: |
           set -euo pipefail
           cat > "${RUNNER_TEMP}/TrufflehogExcludes" <<'EOF'
@@ -1788,11 +1803,36 @@ jobs:
             ScanArgs+=(--include-paths="$RUNNER_TEMP/TrufflehogIncludes")
           fi
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            ScanArgs+=(--branch "$AuditSha")
+            git config --unset remote.origin.partialclonefilter
+            git fetch --quiet --refetch origin
+            "${RUNNER_TEMP}/trufflehog" git file://. "${ScanArgs[@]}" --branch "$AuditSha" \
+              --no-update --only-verified \
+              --exclude-paths="${RUNNER_TEMP}/TrufflehogExcludes"
+            exit 0
           fi
-          "${RUNNER_TEMP}/trufflehog" git file://. "${ScanArgs[@]}" \
-            --no-update --only-verified \
+          Key="$(cat .github/scripts/History/*.sh .github/workflows/MergeQueue.yml | sha256sum | cut -d ' ' -f 1)"
+          Record="${RUNNER_TEMP}/Earlier/Record.json"
+          if [ "$GITHUB_EVENT_NAME" = merge_group ]; then
+            bash .github/scripts/Queue/FetchAncestor.sh "SecretRecord-${ShardGroup}" "${RUNNER_TEMP}/Earlier" ||
+              echo "::warning::The scan record lookup failed; every commit is scanned"
+          fi
+          if ! jq --exit-status --arg Key "$Key" '.Key == $Key' "$Record" > /dev/null 2>&1; then
+            rm -f -- "$Record"
+            git config --unset remote.origin.partialclonefilter
+            git fetch --quiet --refetch origin
+          fi
+          bash .github/scripts/History/ScanVerified.sh "${RUNNER_TEMP}/trufflehog" "$Key" "$Record" \
+            "${RUNNER_TEMP}/Record/Record.json" "${ScanArgs[@]}" \
             --exclude-paths="${RUNNER_TEMP}/TrufflehogExcludes"
+
+      - name: Publish the scan record for later candidates
+        if: github.event_name == 'merge_group'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SecretRecord-${{ matrix.group }}
+          path: ${{ runner.temp }}/Record/Record.json
+          if-no-files-found: error
+          retention-days: 30
 
   trufflehog:
     needs: [admission, trufflehog-shard]
