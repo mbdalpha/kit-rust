@@ -10,3 +10,5 @@ class ModuleDeps:
     Files: set[str] = DataField(default_factory=set[str])
     Folders: set[str] = DataField(default_factory=set[str])
     Opaque: bool = False
+    Spawns: int = 0
+    Openers: set[str] = DataField(default_factory=set[str])

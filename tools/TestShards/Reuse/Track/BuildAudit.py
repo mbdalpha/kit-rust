@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from tools.TestShards.Reuse.Child.ChildStart import GetThread, KQuiet
 from tools.TestShards.Reuse.Track.NoteListMut import NoteListMut
 from tools.TestShards.Reuse.Track.NoteOpenMut import NoteOpenMut
 from tools.TestShards.Reuse.Track.NoteSpawnMut import NoteSpawnMut
@@ -34,6 +35,8 @@ def BuildAudit(State: TrackState) -> Callable[[str, tuple[object, ...]], None]:
     def HandleAudit(EventName: str, ArgList: tuple[object, ...]) -> None:
         IsOpen = EventName == "open"
         IsList = EventName in KListEvents
+        if IsOpen and GetThread() in KQuiet:
+            return
         if not State.Active or not (IsOpen or IsList or EventName in KSpawnEvents):
             return
         try:
@@ -42,7 +45,7 @@ def BuildAudit(State: TrackState) -> Callable[[str, tuple[object, ...]], None]:
             elif IsList:
                 NoteListMut(State, ArgList)
             else:
-                NoteSpawnMut(State)
+                NoteSpawnMut(State, EventName, ArgList)
         except KTrackErrors:
             State.Failures += 1
 

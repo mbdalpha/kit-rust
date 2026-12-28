@@ -13,6 +13,11 @@ KSkippedParts = frozenset(
 @Memoize(maxsize=None)
 def LocateFile(RootText: str, FullText: str) -> str | None:
     RealText = OsLib.path.realpath(FullText)
+    CopyText = OsLib.environ.get("KIT_RESEARCH_CHECKOUT", "")
+    if CopyText and OsLib.path.isdir(CopyText):
+        CopyRoot = OsLib.path.realpath(CopyText) + OsLib.sep
+        if RealText.startswith(CopyRoot):
+            RootText = CopyRoot
     if RealText + OsLib.sep == RootText:
         return ""
     if not RealText.startswith(RootText):

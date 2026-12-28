@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os as OsLib
+
 from tools.TestShards.Reuse.Track.AuditPath import AuditPath
 from tools.TestShards.Reuse.Track.ContextMut import ContextMut
 from tools.TestShards.Reuse.Track.FindOpener import FindOpener
@@ -9,6 +11,8 @@ from tools.TestShards.Reuse.Track.TrackState import TrackState
 # the note list contract needs a shared interpretation so dependency changes cannot revive stale passing results
 def NoteListMut(State: TrackState, ArgList: tuple[object, ...]) -> None:
     PathValue = ArgList[0] if ArgList and ArgList[0] is not None else "."
+    if isinstance(PathValue, int):
+        PathValue = OsLib.readlink(f"/proc/self/fd/{PathValue}")
     RelText = AuditPath(State.RootText, PathValue)
     if RelText is None:
         return

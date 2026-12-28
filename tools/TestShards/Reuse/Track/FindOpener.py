@@ -6,7 +6,9 @@ import os as OsLib
 from tools.TestShards.Reuse.Track.LocateFile import LocateFile
 
 # self dir must remain consistent across callers so dependency changes cannot revive stale passing results
-KSelfDir = OsLib.path.dirname(OsLib.path.abspath(__file__)) + OsLib.sep
+KSelfDir = (
+    OsLib.path.dirname(OsLib.path.dirname(OsLib.path.abspath(__file__))) + OsLib.sep
+)
 
 # import prefix must remain consistent across callers so dependency changes cannot revive stale passing results
 KImportPrefix = "<frozen importlib"
