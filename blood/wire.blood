@@ -104,12 +104,23 @@ layer Printed: Sink needs { std.sys.Stdio } {
     fn put(chunk: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(chunk)? }
 }
 
-/// For the digest form, which stays small and is hashed whole.
+/// For the digest form, which is hashed and never printed.
 layer Kept: Sink {
     fn put(_chunk: [u8]) fails { std.sys.IoError } {}
 }
 
-struct Pen { out: std.bytes.Bytes, digest: bool }
+struct Pen { out: std.bytes.Bytes, digest: bool, hash: std.crypto.Sha256 }
+
+fn new_pen(digest: bool) -> Pen {
+    Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest, hash: std.crypto.Sha256.new() }
+}
+
+/// Hands over a full chunk so that one buffer serves the whole document.
+fn Pen.spill(mut p: Pen) needs { Sink } fails { std.sys.IoError } {
+    if p.out.len() < CHUNK { return }
+    if p.digest { p.hash.update(p.out) } else { Sink.put(p.out)? }
+    p.out.clear()
+}
 
 fn Pen.line(mut p: Pen, depth: u64) {
     p.out.push_byte(10)
@@ -160,6 +171,7 @@ fn Pen.list(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fa
     for i in 0..items.len() {
         if i > 0 { p.next(depth) }
         p.node(items[i], data, depth + 1)?
+        p.spill()?
     }
     p.close(93, depth)
 }
@@ -197,10 +209,7 @@ fn Pen.blob(mut p: Pen, bytes: [u8], depth: u64) needs { Sink } fails { std.sys.
         let end = std.num.min(at + 147456, bytes.len())
         push_base64(mut p.out, bytes[at..end])
         at = end
-        if p.out.len() >= CHUNK {
-            Sink.put(p.out)?
-            p.out.clear()
-        }
+        p.spill()?
     }
     p.out.push_byte(34)
     p.close(125, depth)
@@ -347,14 +356,15 @@ pub fn sha256_hex(data: [u8]) -> str {
 
 /// SHA-256 of the compact document without its source, payload bytes and wrapper metadata.
 pub fn doc_digest(doc: Doc) -> str {
-    let p = Pen { out: std.bytes.Bytes.with_capacity(32768), digest: true }
+    let p = new_pen(true)
     provide { Kept } { try { p.doc(doc, 0)? } catch { _ => {} } }
-    sha256_hex(p.out)
+    p.hash.update(p.out)
+    std.enc.hex_str(p.hash.finish())
 }
 
 /// Prints the report of `kit decode` to standard output.
 pub fn print_decoded(doc: Doc, partial: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let p = Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest: false }
+    let p = new_pen(false)
     p.out.push_str("{\n  \"kind\": \"kit.decode\",\n  \"layer\": \"neutral\",\n  \"partial\": ")
     p.out.push_str(if partial { "true" } else { "false" })
     p.out.push_str(",\n  \"document\": ")

@@ -3,6 +3,8 @@ namespace kit.doc
 const MAX_FILES: u64 = 4096
 const MAX_BYTES: u64 = 4294967296
 const MAX_DEPTH: u64 = 8
+/// Archives read by a search are kept for nested assemblies up to this many bytes in all.
+const KEPT_BYTES: u64 = 67108864
 /// Below this size, starting threads costs more than it saves.
 const PARALLEL_BYTES: u64 = 524288
 
@@ -20,7 +22,7 @@ enum Kind { Features, Product, Cgm, Topology, BrepMode, Scene, Other }
 
 struct Rejected { path: str, reason: str, detail: str }
 
-/// `archive` is set for files the assembly that started the search uses.
+/// `archive` is kept when the assembly that started the search uses it, or when the search is small.
 struct Found { name: str, path: str, is_product: bool, archive: Option<kit.cfv.Archive> }
 
 /// Everything one component search saw. Assemblies in the same folder share it.
@@ -604,12 +606,12 @@ fn search_roots(path: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
 /// A candidate file: the product name it declares, nothing when Python would skip it, or a refusal.
 enum Read { Named { name: str, archive: Option<kit.cfv.Archive> }, Skipped, Stopped { stop: Stop } }
 
-fn read_named(path: str, wanted: Vec<str>) -> Read needs { std.sys.Fs } {
+fn read_named(path: str, wanted: Vec<str>, keep: bool) -> Read needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) catch { _ => return Read.Skipped }
     try {
         let archive = kit.cfv.parse(move data)?
         let name = kit.product.read(archive)?.root_name()
-        let kept: Option<kit.cfv.Archive> = if wanted.contains(name) { .Some(move archive) } else { .None }
+        let kept: Option<kit.cfv.Archive> = if keep || wanted.contains(name) { .Some(move archive) } else { .None }
         Read.Named { name: move name, archive: move kept }
     } catch {
         Stop.Refused { .. } => Read.Skipped,
@@ -668,8 +670,9 @@ fn scan_root(root: str, wanted: Vec<str>, mut s: Search) needs { std.sys.Fs, std
         }
     }
     let read: Vec<Read> = []
-    if s.bytes >= PARALLEL_BYTES { read = std.tasks.par_map_dynamic(files, 1, { (path: str) -> Read => read_named(path, wanted) }) }
-    else { for path in files { read.push(read_named(path, wanted)) } }
+    let keep = s.bytes <= KEPT_BYTES
+    if s.bytes >= PARALLEL_BYTES { read = std.tasks.par_map_dynamic(files, 1, { (path: str) -> Read => read_named(path, wanted, keep) }) }
+    else { for path in files { read.push(read_named(path, wanted, keep)) } }
     for i in 0..files.len() {
         match std.mem.replace(mut read[i], Read.Skipped) {
             Read.Skipped => {}

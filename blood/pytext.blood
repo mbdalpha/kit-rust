@@ -9,12 +9,16 @@ fn push_hex4(mut out: std.bytes.Bytes, value: u32) {
     }
 }
 
+// Bytes to escape, as bits shared by a low-nibble and a high-nibble table: controls, `"`, `\` and,
+// for ASCII output, everything from DEL up.
+const ESCAPED_LOW: [u8; 16] = [1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5, 1, 1, 9]
+const ESCAPED_HIGH: [u8; 16] = [1, 1, 2, 0, 0, 4, 0, 8, 1, 1, 1, 1, 1, 1, 1, 1]
+const ESCAPED_HIGH_UNICODE: [u8; 16] = [1, 1, 2, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
 fn is_plain(text: str, ascii_only: bool) -> bool {
     let d: [u8] = text
-    for b in d {
-        if b < 32 || b == 34 || b == 92 || (ascii_only && b >= 127) { return false }
-    }
-    true
+    let high = if ascii_only { ESCAPED_HIGH } else { ESCAPED_HIGH_UNICODE }
+    std.bytes.find_stop_nibble(d, 0, d.len(), ESCAPED_LOW, high) == d.len()
 }
 
 fn push_escaped(mut out: std.bytes.Bytes, text: str, ascii_only: bool) {
@@ -78,4 +82,24 @@ test "repr picks the quote Python picks" {
     assert repr_printable("a") == "'a'"
     assert repr_printable("a'b") == "\"a'b\""
     assert repr_printable("a'\"b") == "'a\\'\"b'"
+}
+
+test "every ASCII byte is escaped as Python does" {
+    for c in 0..128 {
+        let text = std.bytes.Bytes.new()
+        for _ in 0..20 { text.push_byte(97) }
+        text.push_byte(c.to_u8())
+        let short = std.bytes.Bytes.new()
+        short.push_byte(c.to_u8())
+        let ascii = std.bytes.Bytes.new()
+        push_json(mut ascii, text.to_str()?)
+        let small = std.bytes.Bytes.new()
+        push_json(mut small, short.to_str()?)
+        let raw = std.bytes.Bytes.new()
+        push_json_unicode(mut raw, text.to_str()?)
+        let special = c < 32 || c == 34 || c == 92
+        assert (ascii.len() == 23) == !(special || c == 127)
+        assert (small.len() == 3) == !(special || c == 127)
+        assert (raw.len() == 23) == !special
+    }
 }
