@@ -1,0 +1,177 @@
+namespace kit.freecad
+
+/// A stored shape file, held by one property of one object.
+pub struct Shape { id: str, owner: str, prop: str, file: str, sha256: str, feature: str, body: str, node: u64, part: u64 }
+
+fn read_shapes(n: Native, ranks: Map<str, u64>) -> Vec<Shape> {
+    let shapes: Vec<Shape> = []
+    for o in n.objs {
+        for p in o.props {
+            let .Some(part) = n.xml.child(p.node, "Part") else { continue }
+            let file = n.xml.get(part, "file").to_owned()
+            let .Some(data) = n.entries.get_view_str(file) else { continue }
+            let main = p.name.eq("Shape")
+            shapes.push(Shape {
+                id: "freecad:brep:${o.name}:${p.name}", owner: o.name.clone(), prop: p.name.clone(), sha256: kit.doc.sha256_hex(data[..]), file: move file,
+                feature: if main && ranks.contains_str(o.name) { "freecad:feature:${o.name}" } else { "" },
+                body: if main && is_container(o) { "freecad:body:${o.name}" } else { "" },
+                node: p.node, part,
+            })
+        }
+    }
+    move shapes
+}
+
+/// The version line in the first 256 bytes, where Python skips bytes that are not ASCII.
+fn shape_schema(data: [u8]) -> str {
+    let kept = std.bytes.Bytes.new()
+    for b in data[..std.num.min(data.len(), 256)] { if b < 128 { kept.push_byte(b) } }
+    let head = kept.view_of()
+    let mark = b"CASCADE Topology V"
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find(head, at, head.len(), mark)
+        if at == head.len() { return "FreeCAD PartShape" }
+        let end = at + mark.len()
+        while end < head.len() && head[end] >= '0' && head[end] <= '9' { end += 1 }
+        if end > at + mark.len() { return std.text.from_utf8_lossy(head[at..end]) }
+        at += 1
+    }
+    ""
+}
+
+fn payload_node(id: str, format: str, kind: str, schema: str, sha256: str, move data: kit.doc.Node, stream: str, move origin: kit.doc.Node, move attributes: Vec<kit.doc.Field>, role: str, extension: str) -> kit.doc.Node {
+    kit.doc.Node.Dict([
+        kit.doc.f("$$type", kit.doc.text("BrepPayload")), kit.doc.f("attributes", kit.doc.dict(move attributes)), kit.doc.f("data", move data),
+        kit.doc.f("file_extension", kit.doc.text(extension)), kit.doc.f("format_id", kit.doc.text(format)), kit.doc.f("id", kit.doc.text(id)), kit.doc.f("kind", kit.doc.text(kind)),
+        kit.doc.f("provenance", move origin), kit.doc.f("role", kit.doc.choice("PayloadRole", role)), kit.doc.f("schema", kit.doc.text(schema)),
+        kit.doc.f("sha256", kit.doc.text(sha256)), kit.doc.f("source_stream", kit.doc.text(stream)),
+    ])
+}
+
+fn entry(n: Native, name: str) -> Vec<u8> {
+    if n.entries.get_view_str(name) is .Some(data) { return data.to_owned() }
+    []
+}
+
+fn stream_node(n: Native, name: str) -> kit.doc.Node {
+    kit.doc.Node.Dict([kit.doc.f("data", kit.doc.Node.Blob(entry(n, name))), kit.doc.f("source_stream", kit.doc.text(name))])
+}
+
+/// The payload of a shape. A component document stores it again under its own `id` and `feature`.
+fn shape_node(n: Native, s: Shape, id: str, feature: str, document: str) -> kit.doc.Node {
+    let o: view Obj = n.objs[object_index(n, s.owner)]
+    let attrs: Vec<kit.doc.Field> = [
+        kit.doc.f("freecad.native_document_sha256", kit.doc.text(document)), kit.doc.f("freecad_object", kit.doc.text(s.owner)), kit.doc.f("freecad_object_type", kit.doc.text(o.type_id)),
+        kit.doc.f("freecad_part_attributes", attributes(n.xml, s.part)), kit.doc.f("freecad_property", kit.doc.text(s.prop)), kit.doc.f("freecad_property_data", elem(n.xml, s.node)),
+    ]
+    let beside: Vec<kit.doc.Node> = []
+    for k in n.xml.carrying(s.node, "file") {
+        let name = n.xml.get(k, "file").to_owned()
+        if name.len() > 0 && !name.eq(s.file) && n.entries.contains_str(name) { beside.push(stream_node(n, name)) }
+    }
+    if beside.len() > 0 { attrs.push(kit.doc.f("freecad_sidecars", kit.doc.Node.List(move beside))) }
+    if feature.len() > 0 { attrs.push(kit.doc.f("feature_id", kit.doc.text(feature))) }
+    if s.body.len() > 0 { attrs.push(kit.doc.f("body_id", kit.doc.text(s.body))) }
+    let data = entry(n, s.file)
+    let schema = shape_schema(data)
+    payload_node(id, "opencascade", "shape", schema, s.sha256, kit.doc.Node.Blob(move data), s.file, provenance("${s.owner}.${s.prop}"), move attrs, "brep", ".brep")
+}
+
+fn object_index(n: Native, name: str) -> u64 {
+    if n.by_name.get_view_str(name) is .Some(i) { return i.to_owned() }
+    0
+}
+
+/// The exact shapes of all bodies, or null unless each body has one shape of its own that decodes.
+fn decoded_shapes(n: Native, shapes: Vec<Shape>, bodies: Vec<Body>) -> kit.doc.Node fails { kit.doc.Stop } {
+    if bodies.len() == 0 { return kit.doc.none() }
+    let used: Set<str> = Set.new()
+    let parts = kit.freecad.occ.Parts {}
+    for b in bodies {
+        let own: Vec<u64> = []
+        let made: Vec<u64> = []
+        for i in 0..shapes.len() {
+            if shapes[i].body.eq(b.id) { own.push(i) }
+            if shapes[i].feature.eq(b.final_step) { made.push(i) }
+        }
+        let matches: view Vec<u64> = if own.len() > 0 { own } else { made }
+        if matches.len() != 1 { return kit.doc.none() }
+        let s: view Shape = shapes[matches[0]]
+        if !used.insert(s.id.clone()) { return kit.doc.none() }
+        let owner = kit.freecad.occ.Owner { payload: s.id.clone(), body: b.id.clone(), feature: b.final_step.clone() }
+        let .Some(data) = n.entries.get_view_str(s.file) else { return kit.doc.none() }
+        kit.freecad.occ.decode(data[..], owner, mut parts) catch {
+            kit.freecad.occ.Broken {} => return kit.doc.none(),
+            _ => ?,
+        }
+    }
+    kit.freecad.occ.model(move parts)
+}
+
+struct Facets { points: Vec<V3>, corners: Vec<i64> }
+
+fn word(d: [u8], at: u64, big: bool) -> u32 {
+    if big { return (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32() }
+    (d[at + 3].to_u32() << 24) | (d[at + 2].to_u32() << 16) | (d[at + 1].to_u32() << 8) | d[at].to_u32()
+}
+
+/// FreeCAD's binary mesh file: a 272 byte header, points of three floats, then facets of six words.
+fn binary_facets(d: [u8]) -> Facets {
+    let mesh = Facets { points: [], corners: [] }
+    if d.len() < 296 { return move mesh }
+    let big = !(word(d, 0, false) == 2695938256 && word(d, 4, false) == 65536)
+    if big && !(word(d, 0, true) == 2695938256 && word(d, 4, true) == 65536) { return move mesh }
+    let points = word(d, 264, big).to_u64()
+    let facets = word(d, 268, big).to_u64()
+    if 296 + points * 12 + facets * 24 > d.len() { return move mesh }
+    for i in 0..points {
+        let at = 272 + i * 12
+        mesh.points.push(V3 {
+            x: std.f32.from_bits(word(d, at, big)).to_f64(), y: std.f32.from_bits(word(d, at + 4, big)).to_f64(), z: std.f32.from_bits(word(d, at + 8, big)).to_f64(),
+        })
+    }
+    for i in 0..facets { for k in 0..3 { mesh.corners.push(word(d, 272 + points * 12 + i * 24 + k * 4, big).to_i64()) } }
+    move mesh
+}
+
+fn xml_facets(n: Native, node: u64) -> Facets fails { kit.doc.Stop } {
+    let mesh = Facets { points: [], corners: [] }
+    if n.xml.child(node, "Points").is_none() { return move mesh }
+    for k in n.xml.under(node, "Points", "P") { mesh.points.push(V3 { x: number(n, k, "x", 0.0)?, y: number(n, k, "y", 0.0)?, z: number(n, k, "z", 0.0)? }) }
+    for k in n.xml.under(node, "Faces", "F") { for key in ["p0", "p1", "p2"] { mesh.corners.push(integer(n, k, key, -1)?) } }
+    move mesh
+}
+
+struct Meshes { nodes: Vec<kit.doc.Node>, stored: u64 }
+
+fn read_meshes(n: Native) -> Meshes fails { kit.doc.Stop } {
+    let found = Meshes { nodes: [], stored: 0 }
+    for o in n.objs {
+        for p in o.props {
+            let .Some(node) = n.xml.child(p.node, "Mesh") else { continue }
+            found.stored += 1
+            let file = n.xml.get(node, "file").to_owned()
+            let mesh = if n.entries.get_view_str(file) is .Some(d) { binary_facets(d[..]) } else { xml_facets(n, node)? }
+            if mesh.points.len() == 0 && mesh.corners.len() == 0 { continue }
+            let sound = true
+            for c in mesh.corners { if c < 0 || c >= mesh.points.len().to_i64() { sound = false } }
+            if !sound { continue }
+            let points: Vec<kit.doc.Node> = []
+            for v in mesh.points {
+                if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) { fail kit.cfv.unported("meshes with points that are not finite") }
+                points.push(v3(v))
+            }
+            let facets: Vec<kit.doc.Node> = []
+            for i in 0..mesh.corners.len() / 3 {
+                facets.push(kit.doc.tuple([kit.doc.signed(mesh.corners[i * 3]), kit.doc.signed(mesh.corners[i * 3 + 1]), kit.doc.signed(mesh.corners[i * 3 + 2])]))
+            }
+            found.nodes.push(kit.doc.record("Mesh", [
+                kit.doc.f("id", kit.doc.text("freecad:mesh:${o.name}:${p.name}")), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("vertices", kit.doc.tuple(move points)),
+                kit.doc.f("triangles", kit.doc.tuple(move facets)), kit.doc.f("normals", kit.doc.empty()), kit.doc.f("provenance", provenance("${o.name}.${p.name}")),
+                kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad", snapshot(n, o)), kit.doc.f("source_stream", kit.doc.text(file))])),
+            ]))
+        }
+    }
+    move found
+}

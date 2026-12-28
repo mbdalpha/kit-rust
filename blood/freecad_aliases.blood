@@ -1,0 +1,214 @@
+namespace kit.freecad
+
+/// A spreadsheet cell that other objects can name.
+struct Alias { sheet: str, name: str, param: Param }
+
+/// Why aliases of one sheet cannot be trusted, or why reading all of them stops.
+enum SheetIssue { Skipped { reason: str }, Stopped { reason: str } }
+
+struct Tally { reasons: Vec<str>, counts: Vec<u64> }
+
+fn Tally.add(mut t: Tally, reason: str) {
+    for i in 0..t.reasons.len() {
+        if t.reasons[i].eq(reason) {
+            t.counts[i] += 1
+            return
+        }
+    }
+    t.reasons.push(reason.clone())
+    t.counts.push(1)
+}
+
+fn is_alias_name(name: str) -> bool {
+    let d: [u8] = name
+    d.len() > 0 && is_letter(d[0]) && name_end(d, 0) == d.len()
+}
+
+fn is_cell_address(name: str) -> bool {
+    let d: [u8] = name
+    let at: u64 = 0
+    while at < d.len() && d[at] >= 'A' && d[at] <= 'Z' { at += 1 }
+    let digits = d.len() - at
+    at >= 1 && at <= 3 && digits >= 1 && digits <= 7 && d[at] != '0' && digit_run(d, at) == digits
+}
+
+fn is_reserved(name: str) -> bool {
+    if unit_of(name).is_some() { return true }
+    match kit.freecad.text.fold(name) {
+        "pi" | "e" | "true" | "false" => true,
+        _ => false,
+    }
+}
+
+fn skipped(reason: str) -> SheetIssue { SheetIssue.Skipped { reason: reason.clone() } }
+fn stopped(reason: str) -> SheetIssue { SheetIssue.Stopped { reason: reason.clone() } }
+
+fn read_cells(n: Native, o: Obj) -> Vec<u64> fails { SheetIssue } {
+    let x: view kit.freecad.xml.Xml = n.xml
+    let .Some(prop) = o.prop("cells") else { fail skipped("cells_missing") }
+    if !x.get(prop, "type").eq("Spreadsheet::PropertySheet") { fail skipped("cells_type") }
+    if x.all(prop).len() > 4096 { fail stopped("record_limit") }
+    let groups = x.children(prop, "Cells")
+    if groups.len() != 1 { fail skipped("cells_shape") }
+    let kids = x.all(groups[0])
+    if kids.len() > 4097 { fail stopped("record_limit") }
+    let cells: Vec<u64> = []
+    let links: Vec<u64> = []
+    let other = false
+    for k in kids { if x.is_tag(k, "Cell") { cells.push(k) } else if x.is_tag(k, "XLinks") { links.push(k) } else { other = true } }
+    if other || links.len() > 1 { fail skipped("cell_group_scope") }
+    for k in links {
+        if !x.get(k, "count").eq("0") || x.first(k).is_some() || kit.freecad.text.strip(x.text(k)).len() > 0 { fail skipped("external_links") }
+    }
+    let count = x.get(groups[0], "Count").to_owned()
+    let d: [u8] = count
+    let stated: u64 = 0
+    if d.len() == 0 || d.len() > 4 || digit_run(d, 0) != d.len() { fail skipped("cells_count") }
+    for b in d { stated = stated * 10 + (b - '0').to_u64() }
+    if stated != cells.len() { fail skipped("cells_count") }
+    move cells
+}
+
+fn read_sheet(n: Native, o: Obj, cells: Vec<u64>, mut aliases: Vec<Alias>, mut issues: Tally) fails { SheetIssue } {
+    let x: view kit.freecad.xml.Xml = n.xml
+    let addresses: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    for k in cells {
+        let address = x.get(k, "address").to_owned()
+        if !is_cell_address(address) || !addresses.insert(move address) { fail skipped("ambiguous_cells") }
+        let name = x.get(k, "alias").to_owned()
+        if name.len() == 0 { continue }
+        if !is_alias_name(name) || is_cell_address(name) || is_reserved(name) || !names.insert(move name) { fail skipped("ambiguous_cells") }
+    }
+    for k in cells {
+        let name = x.get(k, "alias").to_owned()
+        if name.len() == 0 { continue }
+        let address = x.get(k, "address").to_owned()
+        let found: Option<Literal> = .None
+        if x.at(k, "content") is .Some(s) { found = read_literal(x.str(s).to_owned()) }
+        let .Some(value) = move found else {
+            issues.add("unsupported_literal")
+            continue
+        }
+        let kind = if unit_of(value.unit) is .Some(u) { unit_kind(u) } else { "number" }
+        aliases.push(Alias {
+            sheet: o.name.clone(),
+            name: name.clone(),
+            param: Param {
+                id: "freecad:parameter:${o.name}:cell:$address", name: "${o.name}.$name", value: real_of(value.number, kind, value.unit), source: "", linked: [],
+                owner: "freecad:object:${o.name}", path: "", origin: .Other,
+                attributes: [kit.doc.f("freecad_alias", kit.doc.text(name)), kit.doc.f("freecad_cell", kit.doc.text(address)), kit.doc.f("freecad_sheet", kit.doc.text(o.name))],
+            },
+        })
+    }
+}
+
+fn read_aliases(n: Native, mut issues: Tally) -> Vec<Alias> fails { SheetIssue } {
+    if n.objs.len() > 16384 { fail stopped("record_limit") }
+    let sheets: u64 = 0
+    for o in n.objs { if o.type_id.eq("Spreadsheet::Sheet") { sheets += 1 } }
+    if sheets > 64 { fail stopped("sheet_limit") }
+    let aliases: Vec<Alias> = []
+    let total: u64 = 0
+    for o in n.objs {
+        if !o.type_id.eq("Spreadsheet::Sheet") { continue }
+        if !is_alias_name(o.name) {
+            issues.add("ambiguous_sheet")
+            continue
+        }
+        let cells = read_cells(n, o) catch {
+            SheetIssue.Skipped { reason } => {
+                issues.add(reason)
+                continue
+            }
+            e => fail move e,
+        }
+        total += cells.len()
+        if total > 4096 { fail stopped("cell_limit") }
+        read_sheet(n, o, cells, mut aliases, mut issues) catch {
+            SheetIssue.Skipped { reason } => issues.add(reason),
+            e => fail move e,
+        }
+    }
+    move aliases
+}
+
+/// The alias a formula names, when the formula is nothing but `Sheet.Alias`.
+fn alias_named(source: str, aliases: Vec<Alias>) -> Result<u64, str> {
+    let text = kit.freecad.text.strip(source).to_owned()
+    let d: [u8] = text
+    let from: u64 = if d.len() > 0 && d[0] == '=' { 1 } else { 0 }
+    from = skip_gaps(d, from)
+    let dot = name_end(d, from)
+    if dot == from || dot >= d.len() || d[dot] != '.' { return .Err("unsupported_reference") }
+    let end = name_end(d, dot + 1)
+    if end == dot + 1 || end != d.len() { return .Err("unsupported_reference") }
+    for i in 0..aliases.len() { if aliases[i].sheet.eq(text[from..dot]) && aliases[i].name.eq(text[dot + 1..end]) { return .Ok(i) } }
+    .Err("missing_or_ambiguous_alias")
+}
+
+fn is_same_quantity(alias: Quantity, value: Quantity) -> bool {
+    let .Some(base) = base_value(alias) else { return false }
+    if !agrees(base.0, base.1.length, base.1.angle, value) { return false }
+    if value.kind.eq("integer") { return alias.value is .Real(a) && value.value is .Int(v) && a == v.to_f64() }
+    true
+}
+
+fn issue_node(message: str, issues: Tally) -> kit.doc.Node {
+    let counts: Vec<kit.doc.Field> = []
+    for i in 0..issues.reasons.len() { counts.push(kit.doc.f(issues.reasons[i], kit.doc.int(issues.counts[i]))) }
+    diagnostic("freecad.sheet_alias.unresolved", message, "warning", [kit.doc.f("counts", kit.doc.dict(move counts))])
+}
+
+fn diagnostic(code: str, message: str, severity: str, move attributes: Vec<kit.doc.Field>) -> kit.doc.Node {
+    kit.doc.record("Diagnostic", [
+        kit.doc.f("code", kit.doc.text(code)), kit.doc.f("message", kit.doc.text(message)), kit.doc.f("severity", kit.doc.choice("Severity", severity)), kit.doc.f("entity_id", kit.doc.text("")),
+        kit.doc.f("provenance", kit.doc.none()), kit.doc.f("attributes", kit.doc.dict(move attributes)),
+    ])
+}
+
+/// Turns named spreadsheet cells into parameters and links the formulas that name one.
+/// Returns a diagnostic when some reference stays open.
+fn link_aliases(n: Native, mut b: Build) -> Option<kit.doc.Node> fails { kit.doc.Stop } {
+    let issues = Tally { reasons: [], counts: [] }
+    let bounded = "Native spreadsheet alias recovery was bounded or unsupported"
+    if b.params.len() > 16384 {
+        issues.add("parameter_limit")
+        return .Some(issue_node(bounded, issues))
+    }
+    let aliases = read_aliases(n, mut issues) catch {
+        SheetIssue.Skipped { reason } | SheetIssue.Stopped { reason } => {
+            let only = Tally { reasons: [reason.clone()], counts: [1] }
+            return .Some(issue_node(bounded, only))
+        }
+    }
+    if aliases.len() > 0 {
+        let ids: Set<str> = Set.new()
+        for a in aliases { let _ = ids.insert(a.param.id.clone()) }
+        for p in b.params { if ids.contains(p.id) { fail kit.cfv.unported("a parameter with the id of a spreadsheet cell") } }
+    }
+    for i in 0..b.params.len() {
+        let target: Option<str> = .None
+        {
+            let p: view Param = b.params[i]
+            if p.source.len() == 0 || p.linked.len() > 0 { continue }
+            if std.text.char_count(p.source) > 1024 {
+                issues.add("expression_limit")
+                continue
+            }
+            match alias_named(p.source, aliases) {
+                .Err(reason) => issues.add(reason),
+                .Ok(k) => {
+                    if !has_saved_value(n, p)? { issues.add("unverified_native_value") } else if !is_same_quantity(aliases[k].param.value, p.value) { issues.add("quantity_mismatch") } else {
+                        target = .Some(aliases[k].param.id.clone())
+                    }
+                }
+            }
+        }
+        if move target is .Some(id) { b.params[i].linked = [move id] }
+    }
+    aliases.sort_by({ (a: Alias, b: Alias) -> std.Ordering => a.param.id.cmp(b.param.id) })
+    for a in move aliases { b.params.push(move a.param) }
+    if issues.reasons.len() == 0 { return .None }
+    .Some(issue_node("Some native spreadsheet references remain unresolved", issues))
+}

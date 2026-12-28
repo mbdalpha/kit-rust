@@ -1,0 +1,370 @@
+namespace kit.freecad
+
+pub enum Datum { Int { value: i64 }, Real { value: f64 }, Text { value: str }, Bool { value: bool } }
+
+/// A parameter value with its kind and unit.
+pub struct Quantity { value: Datum, kind: str, unit: str }
+
+/// Where a parameter's stored text lies, so that later steps can check it against the value.
+@derive(Copy)
+pub enum Origin { Property { node: u64 }, Rule { node: u64 }, Other }
+
+pub struct Param {
+    id: str
+    name: str
+    value: Quantity
+    /// Empty when the parameter has no expression.
+    source: str
+    linked: Vec<str>
+    owner: str
+    path: str
+    origin: Origin
+    attributes: Vec<kit.doc.Field>
+}
+
+/// Property paths whose expressions already belong to a parameter, as `object` and `path`.
+pub struct Used { object: str, path: str }
+
+struct Rule { param: Option<str>, driving: bool, suppressed: bool, node: u64 }
+
+pub struct Sketch { id: str, params: Vec<str>, suppressed: bool, rules: Vec<Rule>, plane: str, entities: u64, node: kit.doc.Node }
+
+pub struct Plane { id: str, node: kit.doc.Node }
+
+pub struct Build { params: Vec<Param>, used: Vec<Used>, planes: Vec<Plane>, sketches: Vec<Sketch> }
+
+fn real_of(x: f64, kind: str, unit: str) -> Quantity { Quantity { value: .Real(x), kind: kind.clone(), unit: unit.clone() } }
+fn length(x: f64) -> Quantity { real_of(x, "length", "mm") }
+
+fn quantity(q: Quantity) -> kit.doc.Node {
+    let value = match q.value {
+        .Int(v) => kit.doc.signed(v),
+        .Real(v) => kit.doc.real(v),
+        .Text(v) => kit.doc.text(v),
+        .Bool(v) => kit.doc.yes(v),
+    }
+    kit.doc.Node.Dict([kit.doc.f("$$type", kit.doc.text("ParameterValue")), kit.doc.f("kind", kit.doc.choice("ValueKind", q.kind)), kit.doc.f("unit", kit.doc.text(q.unit)), kit.doc.f("value", move value)])
+}
+
+fn provenance(native_id: str) -> kit.doc.Node { provenance_with(native_id, []) }
+
+fn provenance_with(native_id: str, move spans: Vec<kit.doc.Node>) -> kit.doc.Node {
+    kit.doc.record("Provenance", [
+        kit.doc.f("adapter", kit.doc.text("freecad.fcstd")), kit.doc.f("attributes", kit.doc.dict([])), kit.doc.f("confidence", kit.doc.real(1.0)),
+        kit.doc.f("native_id", kit.doc.text(native_id)), kit.doc.f("spans", kit.doc.tuple(move spans)),
+    ])
+}
+
+fn text_or_null(s: str) -> kit.doc.Node { if s.len() == 0 { kit.doc.none() } else { kit.doc.text(s) } }
+
+fn text_tuple(items: Vec<str>) -> kit.doc.Node {
+    let nodes: Vec<kit.doc.Node> = []
+    for s in items { nodes.push(kit.doc.text(s)) }
+    kit.doc.tuple(move nodes)
+}
+
+/// The object a sketch is attached to, or empty text.
+fn support_target(n: Native, o: Obj) -> str {
+    for name in ["AttachmentSupport", "Support"] {
+        let .Some(node) = o.prop(name) else { continue }
+        let listed = n.xml.under(node, "LinkSubList", "Link")
+        if listed.len() > 0 && n.xml.get(listed[0], "obj").len() > 0 { return n.xml.get(listed[0], "obj").to_owned() }
+        let paths: [(str, str); 3] = [("LinkSub", "value"), ("Link", "value"), ("XLink", "name")]
+        for path in paths {
+            if n.xml.child(node, path.0) is .Some(k) && n.xml.get(k, path.1).len() > 0 { return n.xml.get(k, path.1).to_owned() }
+        }
+    }
+    ""
+}
+
+fn is_support_plane(n: Native, o: Obj, targets: Set<str>) -> bool {
+    if o.type_id.eq("App::Plane") || o.type_id.eq("Part::DatumPlane") || o.type_id.eq("PartDesign::Plane") || targets.contains(o.name) { return true }
+    let marker = kit.freecad.text.fold("${o.type_id} ${proxy_class(n, o)}")
+    marker.contains("plane") && (o.has("Placement") || o.has("AttachmentOffset"))
+        && (o.has("Support") || o.has("AttachmentSupport") || o.has("AttachmentOffset") || o.has("MapMode"))
+}
+
+const X: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+const Y: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+const Z: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+const ZERO: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+
+@derive(Copy)
+struct Principal { index: u64, frame: Frame }
+
+/// Kit's own frame for an untouched origin plane.
+fn principal_of(n: Native, o: Obj, stored_frame: Frame) -> Option<Principal> {
+    let native = Frame { origin: ZERO, x: X, y: Y, z: Z }
+    let own = Principal { index: 0, frame: native }
+    match o.name {
+        "XY_Plane" => {}
+        "XZ_Plane" => {
+            native = Frame { origin: ZERO, x: X, y: Z, z: V3 { x: 0.0, y: -1.0, z: 0.0 } }
+            own = Principal { index: 1, frame: Frame { origin: ZERO, x: X, y: V3 { x: 0.0, y: 0.0, z: -1.0 }, z: Y } }
+        }
+        "YZ_Plane" => {
+            native = Frame { origin: ZERO, x: Y, y: Z, z: X }
+            own = Principal { index: 2, frame: Frame { origin: ZERO, x: V3 { x: 0.0, y: 0.0, z: -1.0 }, y: Y, z: X } }
+        }
+        _ => return .None,
+    }
+    if !o.type_id.eq("App::Plane") || !string(n, o, "Role").eq(o.name) || !is_same_frame(stored_frame, native) { return .None }
+    .Some(own)
+}
+
+/// A support plane under construction. `target` is the frame sketches on it use.
+struct Support { object: u64, source: Frame, principal: Option<Principal>, target: Frame }
+
+fn list_in(n: Native, o: Obj, name: str, list: str, item: str) -> Vec<u64> {
+    if part(n, o, name, list) is .Some(node) { return n.xml.children(node, item) }
+    []
+}
+
+/// A sketch with constraints or unknown curves cannot move to another frame, so its plane keeps
+/// the stored one.
+fn keeps_stored_frame(n: Native, o: Obj) -> bool fails { kit.doc.Stop } {
+    if list_in(n, o, "Constraints", "ConstraintList", "Constrain").len() > 0 { return true }
+    for node in list_in(n, o, "Geometry", "GeometryList", "Geometry") { if read_geom(n, node)? is .Native { return true } }
+    false
+}
+
+fn is_sketch(o: Obj) -> bool { o.type_id.eq("Sketcher::SketchObject") }
+
+fn plane_node(id: str, name: str, frame: Frame, move attributes: Vec<kit.doc.Field>) -> kit.doc.Node {
+    kit.doc.record("SupportPlane", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("transform", frame_node(frame)),
+        kit.doc.f("support_selection_id", kit.doc.none()), kit.doc.f("offset_parameter_id", kit.doc.none()), kit.doc.f("provenance", kit.doc.none()),
+        kit.doc.f("attributes", kit.doc.dict(move attributes)),
+    ])
+}
+
+fn find_support(n: Native, supports: Vec<Support>, name: str) -> Option<u64> {
+    for i in 0..supports.len() { if n.objs[supports[i].object].name.eq(name) { return .Some(i) } }
+    .None
+}
+
+fn read_planes(n: Native, mut b: Build) -> Vec<Support> fails { kit.doc.Stop } {
+    let targets: Set<str> = Set.new()
+    for o in n.objs {
+        if !is_sketch(o) { continue }
+        let target = support_target(n, o)
+        if target.len() > 0 { let _ = targets.insert(move target) }
+    }
+    let supports: Vec<Support> = []
+    for i in 0..n.objs.len() {
+        if !is_support_plane(n, n.objs[i], targets) { continue }
+        let source = frame_of(placement(n, n.objs[i], "Placement")?)
+        supports.push(Support { object: i, source, principal: principal_of(n, n.objs[i], source), target: source })
+    }
+    for o in n.objs {
+        if !is_sketch(o) { continue }
+        let .Some(at) = find_support(n, supports, support_target(n, o)) else { continue }
+        let .Some(p) = supports[at].principal else { continue }
+        if !is_same_frame(supports[at].source, p.frame) && keeps_stored_frame(n, o)? { supports[at].principal = .None }
+    }
+    for s in mut supports {
+        let o: view Obj = n.objs[s.object]
+        let attributes: Vec<kit.doc.Field> = [kit.doc.f("freecad", snapshot(n, o))]
+        if s.principal is .Some(p) {
+            s.target = p.frame
+            attributes.push(kit.doc.f("principal_index", kit.doc.int(p.index)))
+            attributes.push(kit.doc.f("principal_role", kit.doc.text(o.name)))
+        }
+        let id = "freecad:plane:${o.name}"
+        b.planes.push(Plane { node: plane_node(id, label(n, o), s.target, move attributes), id: move id })
+    }
+    move supports
+}
+
+@derive(Copy)
+struct Slot { entity: i64, point: i64 }
+
+fn whole_or(text: str, fallback: i64) -> i64 fails { kit.doc.Stop } {
+    match kit.freecad.text.whole(text)? {
+        .Value(v) => v,
+        .Bad => fallback,
+        .Huge => fail kit.cfv.unported("whole numbers beyond 64 bits"),
+    }
+}
+
+/// The curves and points a constraint names, in its stored order.
+fn slots_of(n: Native, node: u64) -> Vec<Slot> fails { kit.doc.Stop } {
+    let slots: Vec<Slot> = []
+    if n.xml.has(node, "ElementIds") && n.xml.has(node, "ElementPositions") {
+        let ids = kit.freecad.text.split(n.xml.get(node, "ElementIds"))
+        let points = kit.freecad.text.split(n.xml.get(node, "ElementPositions"))
+        if ids.len() == points.len() { for i in 0..ids.len() { slots.push(Slot { entity: whole_or(ids[i], -2000)?, point: whole_or(points[i], 0)? }) } }
+    }
+    while slots.len() < 3 { slots.push(Slot { entity: -2000, point: 0 }) }
+    let names: [(str, str); 3] = [("First", "FirstPos"), ("Second", "SecondPos"), ("Third", "ThirdPos")]
+    for i in 0..3 {
+        if n.xml.has(node, names[i].0) { slots[i] = Slot { entity: integer(n, node, names[i].0, -2000)?, point: integer(n, node, names[i].1, 0)? } }
+    }
+    move slots
+}
+
+fn is_construction(n: Native, node: u64) -> bool {
+    if n.xml.child(node, "Construction") is .Some(k) {
+        let value = kit.freecad.text.fold(n.xml.get(k, "value"))
+        if value.eq("1") || value.eq("true") { return true }
+    }
+    for k in n.xml.under(node, "GeoExtensions", "GeoExtension") {
+        if n.xml.get(k, "type").eq("Sketcher::SketchGeometryExtension") { return n.xml.get(k, "geometryModeFlags").ends_with("10") }
+    }
+    false
+}
+
+fn rule_kind(code: i64) -> str {
+    let names: [str; 21] = [
+        "coincident", "horizontal", "vertical", "parallel", "tangent", "distance", "distance_x", "distance_y", "angle", "perpendicular", "radius",
+        "equal", "point_on_object", "symmetric", "internal_alignment", "snells_law", "block", "diameter", "weight", "group", "text",
+    ]
+    if code < 1 || code > 21 { return "native" }
+    names[code.to_u64() - 1].clone()
+}
+
+/// The kind and unit of a constraint that carries a dimension.
+fn rule_value_kind(code: i64) -> Option<(str, str)> {
+    match code {
+        6 | 7 | 8 | 11 | 18 => .Some(("length", "mm")),
+        9 => .Some(("angle", "rad")),
+        16 | 19 => .Some(("number", "")),
+        _ => .None,
+    }
+}
+
+fn point_name(index: i64) -> str {
+    match index { 1 => "start", 2 => "end", 3 => "center", _ => "" }
+}
+
+struct References { found: Vec<kit.doc.Node>, slots: Vec<kit.doc.Node> }
+
+fn references_of(n: Native, sketch: str, node: u64, count: u64) -> References fails { kit.doc.Stop } {
+    let refs = References { found: [], slots: [] }
+    let slots = slots_of(n, node)?
+    for i in 0..slots.len() {
+        let s = slots[i]
+        let known = s.entity >= 0 && s.entity < count.to_i64()
+        let id = if known { "${sketch}:entity:${s.entity}" } else { "" }
+        let point = point_name(s.point)
+        let name = match i { 0 => "first", 1 => "second", 2 => "third", _ => "element_$i" }
+        refs.slots.push(kit.doc.Node.Dict([
+            kit.doc.f("entity_id", kit.doc.text(id)), kit.doc.f("freecad_geometry_index", kit.doc.signed(s.entity)), kit.doc.f("freecad_point_index", kit.doc.signed(s.point)),
+            kit.doc.f("point", kit.doc.text(point)), kit.doc.f("slot", kit.doc.text(name)),
+        ]))
+        if known { refs.found.push(kit.doc.record("ConstraintReference", [kit.doc.f("entity_id", kit.doc.text(id)), kit.doc.f("point", kit.doc.text(point))])) }
+    }
+    move refs
+}
+
+/// Adds the parameter behind a dimensional constraint and returns its id.
+fn add_rule_param(n: Native, o: Obj, sketch: str, index: u64, name: str, node: u64, code: i64, formulas: Vec<Formula>, mut b: Build) -> Option<str> fails { kit.doc.Stop } {
+    let .Some(kind) = rule_value_kind(code) else { return .None }
+    let indexed = "Constraints[$index]"
+    let named = "Constraints.$name"
+    let source = formula(formulas, indexed)
+    if source.len() == 0 { source = formula(formulas, named) }
+    if source.len() > 0 {
+        for f in formulas { if f.source.eq(source) && (f.path.eq(indexed) || f.path.eq(named)) { b.used.push(Used { object: o.name.clone(), path: f.path.clone() }) } }
+    }
+    let id = "freecad:parameter:${o.name}:constraint:$index"
+    b.params.push(Param {
+        id: id.clone(),
+        name: "${label(n, o)}.$name",
+        value: real_of(number(n, node, "Value", 0.0)?, kind.0, kind.1),
+        source: move source,
+        linked: [],
+        owner: sketch.clone(),
+        attributes: [kit.doc.f("freecad_constraint", attributes(n.xml, node)), kit.doc.f("freecad_path", kit.doc.text(indexed))],
+        path: move indexed,
+        origin: .Rule(node),
+    })
+    .Some(move id)
+}
+
+fn read_sketch(n: Native, o: Obj, supports: Vec<Support>, mut b: Build) fails { kit.doc.Stop } {
+    let id = "freecad:sketch:${o.name}"
+    let target = support_target(n, o)
+    // Python would find another sketch's synthetic plane under such a name.
+    if target.contains(":") { fail kit.cfv.unported("a sketch support whose name holds a colon") }
+    let at = find_support(n, supports, target)
+    let plane = "freecad:plane:$target"
+    if at.is_none() {
+        plane = "freecad:plane:${o.name}:support"
+        let offset = if o.prop("AttachmentOffset") is .Some(k) { elem(n.xml, k) } else { kit.doc.dict([]) }
+        let name = if target.len() > 0 { target.clone() } else { "${o.name} support" }
+        let extra: Vec<kit.doc.Field> = [kit.doc.f("freecad_attachment_offset", move offset), kit.doc.f("freecad_support", kit.doc.text(target))]
+        b.planes.push(Plane { id: plane.clone(), node: plane_node(plane, name, frame_of(placement(n, o, "Placement")?), move extra) })
+    }
+    let reframe: Option<Reframe> = .None
+    if at is .Some(i) && !is_same_frame(supports[i].source, supports[i].target) { reframe = .Some(reframe_between(supports[i].source, supports[i].target)) }
+    let rule_nodes = list_in(n, o, "Constraints", "ConstraintList", "Constrain")
+    let codes: Vec<i64> = []
+    let fixed: Vec<i64> = []
+    for node in rule_nodes {
+        let code = integer(n, node, "Type", -1)?
+        codes.push(code)
+        if code == 17 { fixed.push(slots_of(n, node)?[0].entity) }
+    }
+    let geoms: Vec<Geom> = []
+    let construction: Vec<bool> = []
+    let entities: Vec<kit.doc.Node> = []
+    for node in list_in(n, o, "Geometry", "GeometryList", "Geometry") {
+        let index = geoms.len()
+        let geom = read_geom(n, node)?
+        if reframe is .Some(r) { geom = r.apply(move geom) }
+        let aside = is_construction(n, node)
+        entities.push(kit.doc.record("SketchEntity", [
+            kit.doc.f("id", kit.doc.text("$id:entity:$index")), kit.doc.f("kind", kit.doc.choice("GeometryKind", geom_kind(n.xml.get(node, "type")))),
+            kit.doc.f("geometry", geom_node(n, node, geom)), kit.doc.f("construction", kit.doc.yes(aside)), kit.doc.f("fixed", kit.doc.yes(fixed.contains(index.to_i64()))),
+            kit.doc.f("provenance", kit.doc.none()),
+            kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad", elem(n.xml, node)), kit.doc.f("freecad_geometry_id", attribute_node(n, node, "id"))])),
+        ]))
+        geoms.push(move geom)
+        construction.push(aside)
+    }
+    let formulas = expressions(n, o)
+    let rules: Vec<Rule> = []
+    let rule_list: Vec<kit.doc.Node> = []
+    let params: Vec<str> = []
+    for i in 0..rule_nodes.len() {
+        let node = rule_nodes[i]
+        let name = n.xml.get(node, "Name").to_owned()
+        if name.len() == 0 { name = "$i" }
+        let refs = references_of(n, id, node, geoms.len())?
+        let param = add_rule_param(n, o, id, i, name, node, codes[i], formulas, mut b)?
+        if param is .Some(p) { params.push(p.clone()) }
+        let driving = !n.xml.get(node, "IsDriving").eq("0")
+        let suppressed = n.xml.get(node, "IsActive").eq("0")
+        rule_list.push(kit.doc.record("SketchConstraint", [
+            kit.doc.f("id", kit.doc.text("$id:constraint:$i")), kit.doc.f("kind", kit.doc.choice("ConstraintKind", rule_kind(codes[i]))), kit.doc.f("references", kit.doc.tuple(move refs.found)),
+            kit.doc.f("parameter_id", text_or_null(param ?? "")), kit.doc.f("driving", kit.doc.yes(driving)), kit.doc.f("suppressed", kit.doc.yes(suppressed)), kit.doc.f("provenance", kit.doc.none()),
+            kit.doc.f("attributes", kit.doc.Node.Dict([
+                kit.doc.f("freecad", attributes(n.xml, node)), kit.doc.f("freecad_reference_slots", kit.doc.Node.List(move refs.slots)), kit.doc.f("freecad_type_code", kit.doc.signed(codes[i])),
+            ])),
+        ]))
+        rules.push(Rule { param: move param, driving, suppressed, node })
+    }
+    let profiles: Vec<kit.doc.Node> = []
+    for ring in closed_profiles(geoms, construction) {
+        let ids: Vec<kit.doc.Node> = []
+        for k in ring { ids.push(kit.doc.text("$id:entity:$k")) }
+        profiles.push(kit.doc.tuple(move ids))
+    }
+    let suppressed = flag(n, o, "SourceSuppressed", flag(n, o, "Suppressed", false))
+    let external = if o.prop("ExternalGeometry") is .Some(k) { elem(n.xml, k) } else { kit.doc.dict([]) }
+    let node = kit.doc.record("Sketch", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("support_plane_id", kit.doc.text(plane)), kit.doc.f("entities", kit.doc.tuple(move entities)),
+        kit.doc.f("constraints", kit.doc.tuple(move rule_list)), kit.doc.f("parameter_ids", text_tuple(params)), kit.doc.f("closed_profile_entity_ids", kit.doc.tuple(move profiles)),
+        kit.doc.f("suppressed", kit.doc.yes(suppressed)), kit.doc.f("provenance", kit.doc.none()),
+        kit.doc.f("attributes", kit.doc.Node.Dict([
+            kit.doc.f("external_geometry", move external), kit.doc.f("freecad", snapshot(n, o)), kit.doc.f("fully_constrained", kit.doc.yes(flag(n, o, "FullyConstrained", false))),
+        ])),
+    ])
+    b.sketches.push(Sketch { id: move id, params: move params, suppressed, rules: move rules, plane: move plane, entities: geoms.len(), node: move node })
+}
+
+fn read_sketches(n: Native, mut b: Build) fails { kit.doc.Stop } {
+    let supports = read_planes(n, mut b)?
+    for o in n.objs { if is_sketch(o) { read_sketch(n, o, supports, mut b)? } }
+}

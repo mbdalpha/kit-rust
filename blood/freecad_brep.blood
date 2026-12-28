@@ -1,0 +1,476 @@
+namespace kit.freecad.occ
+
+/// The B-rep records of every decoded body, in the order Python lists them.
+pub struct Parts {
+    bodies: Vec<kit.doc.Node> = []
+    coedges: Vec<kit.doc.Node> = []
+    curves: Vec<kit.doc.Node> = []
+    edges: Vec<kit.doc.Node> = []
+    face_uses: Vec<kit.doc.Node> = []
+    faces: Vec<kit.doc.Node> = []
+    loops: Vec<kit.doc.Node> = []
+    regions: Vec<kit.doc.Node> = []
+    shell_uses: Vec<kit.doc.Node> = []
+    shells: Vec<kit.doc.Node> = []
+    surfaces: Vec<kit.doc.Node> = []
+    vertices: Vec<kit.doc.Node> = []
+}
+
+/// Which payload and design body a shape belongs to.
+pub struct Owner { payload: str, body: str, feature: str }
+
+/// Fields must already be in key order, which saves sorting every record.
+fn item(kind: str, move id: str, move before: Vec<kit.doc.Field>, move after: Vec<kit.doc.Field>) -> kit.doc.Node { part_with(kind, kit.doc.Node.Dict([]), move id, move before, move after) }
+
+fn part_with(kind: str, move attributes: kit.doc.Node, move id: str, move before: Vec<kit.doc.Field>, move after: Vec<kit.doc.Field>) -> kit.doc.Node {
+    let fields: Vec<kit.doc.Field> = [kit.doc.f("$$type", kit.doc.text(kind)), kit.doc.f("attributes", move attributes)]
+    for f in move before { fields.push(move f) }
+    fields.push(kit.doc.f("id", kit.doc.Node.Text(move id)))
+    for f in move after { fields.push(move f) }
+    kit.doc.Node.Dict(move fields)
+}
+
+fn owned(move s: str) -> kit.doc.Node { kit.doc.Node.Text(move s) }
+
+fn check_finite3(v: kit.freecad.V3) fails { Broken } { if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) { fail Broken {} } }
+
+fn curve_node(prefix: str, number: u64, c: Curve) -> kit.doc.Node fails { Broken } {
+    check_finite3(c.origin)?
+    check_finite3(c.axis)?
+    let id = "$prefix:curve:$number"
+    let index = kit.doc.Node.Dict([kit.doc.f("opencascade_index", kit.doc.int(c.index))])
+    if !c.circle {
+        return part_with("LineCurve", move index, move id, [kit.doc.f("direction", kit.freecad.v3(c.axis))], [kit.doc.f("origin", kit.freecad.v3(c.origin)), kit.doc.f("provenance", kit.doc.none())])
+    }
+    check_finite3(c.side)?
+    if !c.radius.is_finite() || c.radius <= 0.0 { fail Broken {} }
+    part_with("CircleCurve", move index, move id, [kit.doc.f("axis", kit.freecad.v3(c.axis)), kit.doc.f("center", kit.freecad.v3(c.origin))], [
+        kit.doc.f("provenance", kit.doc.none()), kit.doc.f("radius", kit.doc.real(c.radius)), kit.doc.f("reference_direction", kit.freecad.v3(c.side)),
+    ])
+}
+
+fn surface_node(prefix: str, number: u64, s: Surface) -> kit.doc.Node fails { Broken } {
+    check_finite3(s.origin)?
+    check_finite3(s.normal)?
+    check_finite3(s.side)?
+    let id = "$prefix:surface:$number"
+    let extra = kit.doc.Node.Dict([
+        kit.doc.f("opencascade_index", kit.doc.int(s.index)), kit.doc.f("reference_y", kit.doc.tuple([kit.doc.real(s.up.x), kit.doc.real(s.up.y), kit.doc.real(s.up.z)])),
+    ])
+    if !s.cylinder {
+        return part_with("PlaneSurface", move extra, move id, [], [
+            kit.doc.f("normal", kit.freecad.v3(s.normal)), kit.doc.f("origin", kit.freecad.v3(s.origin)), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("reference_direction", kit.freecad.v3(s.side)),
+        ])
+    }
+    if !s.radius.is_finite() || s.radius <= 0.0 { fail Broken {} }
+    part_with("CylinderSurface", move extra, move id, [kit.doc.f("axis", kit.freecad.v3(s.normal))], [
+        kit.doc.f("origin", kit.freecad.v3(s.origin)), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("radius", kit.doc.real(s.radius)), kit.doc.f("reference_direction", kit.freecad.v3(s.side)),
+    ])
+}
+
+/// Appends `format(x, '.15g')` in a normalised spelling: sign, digits without trailing zeros, exponent.
+fn push_rounded(mut key: str, x: f64) {
+    if x == 0.0 {
+        key.push(if x.to_bits() == 0 { "0 " } else { "-0 " })
+        return
+    }
+    let written = std.bytes.Bytes.new()
+    kit.pytext.push_real(mut written, x.abs())
+    let shortest = written.view_of()
+    let digits: Vec<u8> = []
+    let exponent: i64 = 0
+    let point = false
+    let at: u64 = 0
+    while at < shortest.len() {
+        let b = shortest[at]
+        at += 1
+        if b == '.' { point = true } else if b == 'e' {
+            let negative = shortest[at] == '-'
+            if negative || shortest[at] == '+' { at += 1 }
+            let power: i64 = 0
+            while at < shortest.len() {
+                power = power * 10 + (shortest[at] - '0').to_i64()
+                at += 1
+            }
+            exponent += if negative { -power } else { power }
+        } else {
+            if point { exponent -= 1 }
+            if digits.len() > 0 || b != '0' { digits.push(b - '0') }
+        }
+    }
+    if digits.len() > 15 {
+        let up = digits[15] >= 5
+        if digits[15] == 5 && digits.len() == 16 { up = is_above_half(x.abs(), digits, exponent) }
+        exponent += (digits.len() - 15).to_i64()
+        digits.truncate(15)
+        if up {
+            let k: u64 = 15
+            while k > 0 && digits[k - 1] == 9 {
+                digits[k - 1] = 0
+                k -= 1
+            }
+            if k > 0 { digits[k - 1] += 1 } else {
+                digits[0] = 1
+                exponent += 1
+            }
+        }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == 0 {
+        digits.truncate(digits.len() - 1)
+        exponent += 1
+    }
+    if x < 0.0 { key.push("-") }
+    for d in digits { key.push("$d") }
+    key.push("e$exponent ")
+}
+
+/// Whether `x` rounds up when its shortest spelling ends in a lone 5 after 15 digits.
+/// The exact value decides, and an exact tie goes to the even digit.
+fn is_above_half(x: f64, digits: Vec<u8>, exponent: i64) -> bool {
+    let exact = std.text.fmt_f64_fixed(x, 1074)
+    let d: [u8] = exact
+    let seen: u64 = 0
+    for b in d {
+        if b == '.' || (seen == 0 && b == '0') { continue }
+        let want: u8 = if seen < digits.len() { digits[seen] } else { 0 }
+        let digit = b - '0'
+        if digit != want { return digit > want }
+        seen += 1
+    }
+    digits[14] % 2 == 1
+}
+
+/// Maps each vertex to the first one at the same place.
+fn canonical_vertices(records: Vec<Record>) -> Vec<u64> fails { Broken } {
+    let same: Vec<u64> = []
+    for _ in 0..records.len() { same.push(0) }
+    let buckets: Map<str, Vec<u64>> = Map.new()
+    let k = records.len()
+    while k > 1 {
+        k -= 1
+        let r: view Record = records[k]
+        if !(r.kind is .Vertex) { continue }
+        let key = ""
+        push_rounded(mut key, r.point.x)
+        push_rounded(mut key, r.point.y)
+        push_rounded(mut key, r.point.z)
+        let known: Vec<u64> = []
+        if buckets.get_view_str(key) is .Some(list) { known = list.to_owned() }
+        let found: u64 = 0
+        for other in known {
+            let o: view Record = records[other]
+            let tolerance = if o.tolerance > r.tolerance { o.tolerance } else { r.tolerance }
+            let x = r.point.x - o.point.x
+            let y = r.point.y - o.point.y
+            let z = r.point.z - o.point.z
+            if x * x + y * y + z * z <= tolerance * tolerance {
+                found = other
+                break
+            }
+        }
+        if found == 0 {
+            if known.len() >= 64 { fail Broken {} }
+            known.push(k)
+            buckets.insert(move key, move known)
+            found = k
+        }
+        same[k] = found
+    }
+    move same
+}
+
+@derive(Copy)
+struct Ends { start: u64, end: u64 }
+
+fn ends_of(ends: Vec<Ends>, use_: Ref) -> Ends {
+    let e = ends[use_.record]
+    if use_.sign == '-' { Ends { start: e.end, end: e.start } } else { e }
+}
+
+/// Puts the edges of a wire in walking order. The walk takes the earliest unused edge at every
+/// vertex and splices detours back in, which is how Python orders them.
+fn order_wire(uses: Vec<Ref>, ends: Vec<Ends>) -> Vec<Ref> fails { Broken } {
+    let heads: Map<u64, u64> = Map.new()
+    let nexts: Vec<u64> = []
+    for _ in 0..uses.len() { nexts.push(0) }
+    let i = uses.len()
+    while i > 0 {
+        i -= 1
+        let from = ends_of(ends, uses[i]).start
+        if heads.get_view(from) is .Some(h) { nexts[i] = h.to_owned() }
+        heads.insert(from, i + 1)
+    }
+    let vertices: Vec<u64> = [ends_of(ends, uses[0]).start]
+    let path: Vec<u64> = []
+    let circuit: Vec<Ref> = []
+    while vertices.len() > 0 {
+        let here = vertices[vertices.len() - 1]
+        let head: u64 = 0
+        if heads.get_view(here) is .Some(h) { head = h.to_owned() }
+        if head != 0 {
+            heads.insert(here, nexts[head - 1])
+            path.push(head - 1)
+            vertices.push(ends_of(ends, uses[head - 1]).end)
+            continue
+        }
+        vertices.truncate(vertices.len() - 1)
+        if path.len() > 0 {
+            circuit.push(uses[path[path.len() - 1]])
+            path.truncate(path.len() - 1)
+        }
+    }
+    circuit.reverse()
+    if circuit.len() != uses.len() { fail Broken {} }
+    let last = ends_of(ends, circuit[circuit.len() - 1]).end
+    for u in circuit {
+        let e = ends_of(ends, u)
+        if e.start != last { fail Broken {} }
+        last = e.end
+    }
+    move circuit
+}
+
+fn is_plain(sign: u8) -> bool { sign == '+' || sign == '-' }
+
+fn opposite(sign: u8) -> u8 fails { Broken } {
+    if sign == '+' { return '-' }
+    if sign == '-' { return '+' }
+    fail Broken {}
+}
+
+fn add_edges(s: Shape, prefix: str, mut p: Parts) -> Vec<Ends> fails { Broken } {
+    let same = canonical_vertices(s.records)?
+    let ends: Vec<Ends> = []
+    for _ in 0..s.records.len() { ends.push(Ends { start: 0, end: 0 }) }
+    let k = s.records.len()
+    while k > 1 {
+        k -= 1
+        let r: view Record = s.records[k]
+        if r.kind is .Vertex {
+            check_finite3(r.point)?
+            if r.kids.len() > 0 || !r.tolerance.is_finite() { fail Broken {} }
+            p.vertices.push(item("BrepVertex", "$prefix:vertex:$k", [], [
+                kit.doc.f("point", kit.freecad.v3(r.point)), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("tolerance", kit.doc.real(r.tolerance)),
+            ]))
+        }
+    }
+    k = s.records.len()
+    while k > 1 {
+        k -= 1
+        let r: view Record = s.records[k]
+        if !(r.kind is .Edge) { continue }
+        if r.kids.len() != 2 || !(r.from.is_finite() && r.to.is_finite() && r.tolerance.is_finite()) { fail Broken {} }
+        let first = r.kids[0]
+        let second = r.kids[1]
+        if first.sign == '-' {
+            first = r.kids[1]
+            second = r.kids[0]
+        }
+        if first.sign != '+' || second.sign != '-' || !(s.records[first.record].kind is .Vertex) || !(s.records[second.record].kind is .Vertex) { fail Broken {} }
+        let e = Ends { start: same[first.record], end: same[second.record] }
+        ends[k] = e
+        p.edges.push(item("BrepEdge", "$prefix:edge:$k", [
+            kit.doc.f("curve_id", owned("$prefix:curve:${r.carrier}")), kit.doc.f("degenerate", kit.doc.yes(false)),
+            kit.doc.f("end_parameter", kit.doc.real(r.to)), kit.doc.f("end_vertex_id", owned("$prefix:vertex:${e.end}")),
+        ], [
+            kit.doc.f("provenance", kit.doc.none()), kit.doc.f("start_parameter", kit.doc.real(r.from)), kit.doc.f("start_vertex_id", owned("$prefix:vertex:${e.start}")),
+            kit.doc.f("tolerance", kit.doc.real(r.tolerance)),
+        ]))
+    }
+    move ends
+}
+
+fn add_faces(s: Shape, prefix: str, ends: Vec<Ends>, mut p: Parts) fails { Broken } {
+    let k = s.records.len()
+    while k > 1 {
+        k -= 1
+        let r: view Record = s.records[k]
+        if !(r.kind is .Face) { continue }
+        if r.kids.len() == 0 || !r.tolerance.is_finite() { fail Broken {} }
+        let loop_ids: Vec<kit.doc.Node> = []
+        for w in 0..r.kids.len() {
+            let wire = r.kids[w]
+            let held: view Record = s.records[wire.record]
+            if !is_plain(wire.sign) || !(held.kind is .Wire) || held.kids.len() == 0 { fail Broken {} }
+            let uses: Vec<Ref> = []
+            for i in 0..held.kids.len() {
+                let u = if wire.sign == '-' { held.kids[held.kids.len() - 1 - i] } else { held.kids[i] }
+                if wire.sign == '-' { u.sign = opposite(u.sign)? }
+                if !is_plain(u.sign) || !(s.records[u.record].kind is .Edge) { fail Broken {} }
+                uses.push(u)
+            }
+            let many = r.kids.len() > 1
+            let ids: Vec<kit.doc.Node> = []
+            let step: u64 = 0
+            for u in order_wire(uses, ends)? {
+                step += 1
+                let id = if many { "$prefix:coedge:$k:${w + 1}:$step" } else { "$prefix:coedge:$k:$step" }
+                ids.push(kit.doc.text(id))
+                p.coedges.push(item("BrepCoedge", move id, [kit.doc.f("edge_id", owned("$prefix:edge:${u.record}"))], [
+                    kit.doc.f("pcurve_id", kit.doc.text("")), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("reversed", kit.doc.yes(u.sign == '-')),
+                ]))
+            }
+            let id = if many { "$prefix:loop:$k:${w + 1}" } else { "$prefix:loop:$k" }
+            loop_ids.push(kit.doc.text(id))
+            p.loops.push(item("BrepLoop", move id, [kit.doc.f("coedge_ids", kit.doc.tuple(move ids))], [kit.doc.f("outer", kit.doc.yes(w == 0)), kit.doc.f("provenance", kit.doc.none())]))
+        }
+        p.faces.push(part_with("BrepFace", kit.doc.Node.Dict([kit.doc.f("natural_restriction", kit.doc.yes(r.natural))]), "$prefix:face:$k", [], [
+            kit.doc.f("loop_ids", kit.doc.tuple(move loop_ids)), kit.doc.f("provenance", kit.doc.none()), kit.doc.f("same_sense", kit.doc.yes(true)),
+            kit.doc.f("surface_id", owned("$prefix:surface:${r.carrier}")), kit.doc.f("tolerance", kit.doc.real(r.tolerance)),
+        ]))
+    }
+}
+
+fn add_face_use(mut p: Parts, id: str, move face: str, reversed: bool) {
+    p.face_uses.push(item("BrepFaceUse", id.clone(), [kit.doc.f("face_id", owned(move face))], [kit.doc.f("provenance", kit.doc.none()), kit.doc.f("reversed", kit.doc.yes(reversed))]))
+}
+
+fn add_shell(mut p: Parts, id: str, move uses: Vec<kit.doc.Node>, closed: bool) {
+    p.shells.push(item("BrepShell", id.clone(), [kit.doc.f("closed", kit.doc.yes(closed)), kit.doc.f("face_use_ids", kit.doc.tuple(move uses))], [kit.doc.f("provenance", kit.doc.none())]))
+}
+
+fn add_shell_use(mut p: Parts, id: str, move shell: str, reversed: bool) {
+    p.shell_uses.push(item("BrepShellUse", id.clone(), [], [kit.doc.f("provenance", kit.doc.none()), kit.doc.f("reversed", kit.doc.yes(reversed)), kit.doc.f("shell_id", owned(move shell))]))
+}
+
+fn add_region(mut p: Parts, id: str, move uses: Vec<kit.doc.Node>, solid: bool) {
+    p.regions.push(item("BrepRegion", id.clone(), [], [kit.doc.f("provenance", kit.doc.none()), kit.doc.f("shell_use_ids", kit.doc.tuple(move uses)), kit.doc.f("solid", kit.doc.yes(solid))]))
+}
+
+/// Shells hold faces and solids hold shells, each through uses that carry an orientation.
+fn add_groups(s: Shape, prefix: str, solids: bool, mut p: Parts) fails { Broken } {
+    let k = s.records.len()
+    while k > 1 {
+        k -= 1
+        let r: view Record = s.records[k]
+        if solids { if !(r.kind is .Solid) { continue } } else if !(r.kind is .Shell) { continue }
+        if r.kids.len() == 0 { fail Broken {} }
+        let ids: Vec<kit.doc.Node> = []
+        for i in 0..r.kids.len() {
+            let kid = r.kids[i]
+            if !is_plain(kid.sign) { fail Broken {} }
+            let reversed = kid.sign == '-'
+            let id = if solids { "$prefix:shell-use:$k:${i + 1}" } else { "$prefix:face-use:$k:${i + 1}" }
+            if solids {
+                if !(s.records[kid.record].kind is .Shell) { fail Broken {} }
+                add_shell_use(mut p, id, "$prefix:shell:${kid.record}", reversed)
+            } else {
+                if !(s.records[kid.record].kind is .Face) { fail Broken {} }
+                add_face_use(mut p, id, "$prefix:face:${kid.record}", reversed)
+            }
+            ids.push(owned(move id))
+        }
+        if solids { add_region(mut p, "$prefix:region:$k", move ids, true) } else { add_shell(mut p, "$prefix:shell:$k", move ids, r.closed) }
+    }
+}
+
+/// What the body itself holds, collected from the root shape downwards.
+struct Roots { regions: Vec<kit.doc.Node>, vertices: Vec<kit.doc.Node>, seen: Set<u64> }
+
+fn collect(s: Shape, prefix: str, r: Ref, mut roots: Roots, mut p: Parts) fails { Broken } {
+    if !roots.seen.insert(r.record * 256 + r.sign.to_u64()) { fail Broken {} }
+    let held: view Record = s.records[r.record]
+    let reversed = r.sign == '-'
+    let next = roots.regions.len() + 1
+    match held.kind {
+        .Compound => {
+            if held.kids.len() == 0 { fail Broken {} }
+            for kid in held.kids {
+                let sign = kid.sign
+                if reversed { sign = opposite(sign)? } else if r.sign != '+' { fail Broken {} }
+                collect(s, prefix, Ref { sign, record: kid.record, place: 0 }, mut roots, mut p)?
+            }
+        }
+        .Solid => {
+            if r.sign != '+' { fail Broken {} }
+            roots.regions.push(owned("$prefix:region:${r.record}"))
+        }
+        .Shell => {
+            let id = "$prefix:shell-use:root:$next"
+            add_shell_use(mut p, id, "$prefix:shell:${r.record}", reversed)
+            let space = "$prefix:region:root:$next"
+            add_region(mut p, space, [owned(move id)], false)
+            roots.regions.push(owned(move space))
+        }
+        .Face => {
+            if !is_plain(r.sign) { fail Broken {} }
+            let face_use = "$prefix:face-use:root:$next"
+            add_face_use(mut p, face_use, "$prefix:face:${r.record}", reversed)
+            let shell = "$prefix:shell:root:$next"
+            add_shell(mut p, shell, [owned(move face_use)], false)
+            let shell_use = "$prefix:shell-use:root:$next"
+            add_shell_use(mut p, shell_use, move shell, false)
+            let space = "$prefix:region:root:$next"
+            add_region(mut p, space, [owned(move shell_use)], false)
+            roots.regions.push(owned(move space))
+        }
+        .Vertex => {
+            if r.sign != '+' { fail Broken {} }
+            roots.vertices.push(owned("$prefix:vertex:${r.record}"))
+        }
+        _ => fail Broken {},
+    }
+}
+
+/// Python gives up on deep nesting at a depth that depends on its caller.
+fn check_depth(s: Shape) fails { kit.doc.Stop } {
+    let depths: Vec<u64> = []
+    for _ in 0..s.records.len() { depths.push(0) }
+    let k = s.records.len()
+    while k > 1 {
+        k -= 1
+        for kid in s.records[k].kids { if depths[kid.record] + 1 > depths[k] { depths[k] = depths[kid.record] + 1 } }
+        if depths[k] > 300 { fail kit.cfv.unported("shapes nested more than 300 levels deep") }
+    }
+}
+
+/// Decodes one OpenCASCADE text shape and adds its records to `p`.
+pub fn decode(data: [u8], owner: Owner, mut p: Parts) fails { Broken, kit.doc.Stop } {
+    if data.len() == 0 || data.len() > MAX_BYTES || std.text.char_count(owner.body) > 512 { fail Broken {} }
+    let prefix = "freecad:occ:${kit.doc.sha256_hex(owner.payload)[..20]}"
+    let stored = read_shape(data)?
+    check_depth(stored)?
+    let s = apply_places(move stored)?
+    for i in 0..s.curves.len() { p.curves.push(curve_node(prefix, i + 1, s.curves[i])?) }
+    for i in 0..s.surfaces.len() { p.surfaces.push(surface_node(prefix, i + 1, s.surfaces[i])?) }
+    let ends = add_edges(s, prefix, mut p)?
+    add_faces(s, prefix, ends, mut p)?
+    add_groups(s, prefix, false, mut p)?
+    add_groups(s, prefix, true, mut p)?
+    let roots = Roots { regions: [], vertices: [], seen: Set.new() }
+    collect(s, prefix, s.root, mut roots, mut p)?
+    if roots.regions.len() == 0 && roots.vertices.len() == 0 { fail Broken {} }
+    p.bodies.push(part_with("BrepBody", kit.doc.Node.Dict([kit.doc.f("brep_payload_id", kit.doc.text(owner.payload)), kit.doc.f("feature_id", kit.doc.text(owner.feature))]),
+        "$prefix:body:1", [kit.doc.f("design_body_id", kit.doc.text(owner.body))], [
+            kit.doc.f("provenance", kit.doc.none()), kit.doc.f("region_ids", kit.doc.tuple(move roots.regions)), kit.doc.f("transform", kit.freecad.frame_node(kit.freecad.unit_frame())),
+            kit.doc.f("vertex_ids", kit.doc.tuple(move roots.vertices)), kit.doc.f("wire_ids", kit.doc.empty()),
+        ]))
+}
+
+pub fn model(move p: Parts) -> kit.doc.Node {
+    kit.doc.Node.Dict([
+        kit.doc.f("$$type", kit.doc.text("BrepModel")), kit.doc.f("bodies", kit.doc.tuple(move p.bodies)), kit.doc.f("coedges", kit.doc.tuple(move p.coedges)),
+        kit.doc.f("curves", kit.doc.tuple(move p.curves)), kit.doc.f("edges", kit.doc.tuple(move p.edges)), kit.doc.f("face_uses", kit.doc.tuple(move p.face_uses)),
+        kit.doc.f("faces", kit.doc.tuple(move p.faces)), kit.doc.f("loops", kit.doc.tuple(move p.loops)), kit.doc.f("pcurves", kit.doc.empty()),
+        kit.doc.f("regions", kit.doc.tuple(move p.regions)), kit.doc.f("schema_version", kit.doc.text("1.0")), kit.doc.f("shell_uses", kit.doc.tuple(move p.shell_uses)),
+        kit.doc.f("shells", kit.doc.tuple(move p.shells)), kit.doc.f("surfaces", kit.doc.tuple(move p.surfaces)), kit.doc.f("vertices", kit.doc.tuple(move p.vertices)),
+        kit.doc.f("wires", kit.doc.empty()),
+    ])
+}
+
+fn is_rounded(x: f64, want: str) -> bool {
+    let key = ""
+    push_rounded(mut key, x)
+    key.eq(want)
+}
+
+test "vertices are compared at fifteen digits" {
+    assert is_rounded(0.0, "0 ")
+    assert is_rounded(-0.0, "-0 ")
+    assert is_rounded(-25.5, "-255e-1 ")
+    assert is_rounded(0.1 + 0.2, "3e-1 ")
+    assert is_rounded(1e22, "1e22 ")
+    assert is_rounded(9.999999999999999, "1e1 ")
+    assert is_rounded(2.000000000000005, "2e0 ")
+    assert is_rounded(0.1000000000000005, "100000000000001e-15 ")
+}

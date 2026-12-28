@@ -1,0 +1,347 @@
+namespace kit.freecad
+
+@derive(Copy)
+pub struct V2 { x: f64, y: f64 }
+@derive(Copy)
+pub struct V3 { x: f64, y: f64, z: f64 }
+@derive(Copy)
+pub struct Frame { origin: V3, x: V3, y: V3, z: V3 }
+/// Start and end angle of a trimmed curve.
+@derive(Copy)
+pub struct Trim { from: f64, to: f64 }
+@derive(Copy)
+enum Conic { Ellipse, Hyperbola, Parabola }
+
+enum Geom {
+    Point { at: V2 },
+    Line { start: V2, end: V2 },
+    Circle { center: V2, radius: f64 },
+    Arc { center: V2, radius: f64, trim: Trim },
+    Conic { kind: Conic, center: V2, axis: V2, major: f64, minor: f64, trim: Option<Trim> },
+    Spline { points: Vec<V2>, degree: i64, knots: Vec<f64>, counts: Vec<i64>, weights: Vec<f64>, periodic: bool },
+    Native,
+}
+
+fn v2(p: V2) -> kit.doc.Node {
+    kit.doc.Node.Dict([kit.doc.f("$$type", kit.doc.text("Vector2")), kit.doc.f("x", kit.doc.real(p.x)), kit.doc.f("y", kit.doc.real(p.y))])
+}
+
+pub fn v3(p: V3) -> kit.doc.Node {
+    kit.doc.Node.Dict([kit.doc.f("$$type", kit.doc.text("Vector3")), kit.doc.f("x", kit.doc.real(p.x)), kit.doc.f("y", kit.doc.real(p.y)), kit.doc.f("z", kit.doc.real(p.z))])
+}
+
+pub fn frame_node(t: Frame) -> kit.doc.Node {
+    kit.doc.record("Transform", [kit.doc.f("origin", v3(t.origin)), kit.doc.f("x_axis", v3(t.x)), kit.doc.f("y_axis", v3(t.y)), kit.doc.f("z_axis", v3(t.z))])
+}
+
+pub fn unit_frame() -> Frame {
+    Frame { origin: V3 { x: 0.0, y: 0.0, z: 0.0 }, x: V3 { x: 1.0, y: 0.0, z: 0.0 }, y: V3 { x: 0.0, y: 1.0, z: 0.0 }, z: V3 { x: 0.0, y: 0.0, z: 1.0 } }
+}
+
+fn reals(items: Vec<f64>) -> kit.doc.Node {
+    let nodes: Vec<kit.doc.Node> = []
+    for x in items { nodes.push(kit.doc.real(x)) }
+    kit.doc.tuple(move nodes)
+}
+
+/// The row-major 4 by 4 matrix of a stored placement, or the identity for none.
+fn placement_matrix(n: Native, node: Option<u64>) -> Vec<f64> fails { kit.doc.Stop } {
+    let .Some(k) = node else { return [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] }
+    let a = number(n, k, "Q0", 0.0)?
+    let b = number(n, k, "Q1", 0.0)?
+    let c = number(n, k, "Q2", 0.0)?
+    let w = number(n, k, "Q3", 1.0)?
+    let size = (a * a + b * b + c * c + w * w).sqrt()
+    if size <= 1e-15 {
+        a = 0.0
+        b = 0.0
+        c = 0.0
+        w = 1.0
+    } else {
+        a = a / size
+        b = b / size
+        c = c / size
+        w = w / size
+    }
+    [
+        1.0 - 2.0 * (b * b + c * c), 2.0 * (a * b - c * w), 2.0 * (a * c + b * w), number(n, k, "Px", 0.0)?,
+        2.0 * (a * b + c * w), 1.0 - 2.0 * (a * a + c * c), 2.0 * (b * c - a * w), number(n, k, "Py", 0.0)?,
+        2.0 * (a * c - b * w), 2.0 * (b * c + a * w), 1.0 - 2.0 * (a * a + b * b), number(n, k, "Pz", 0.0)?,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+fn placement(n: Native, o: Obj, name: str) -> Vec<f64> fails { kit.doc.Stop } {
+    placement_matrix(n, part(n, o, name, "PropertyPlacement"))?
+}
+
+fn frame_of(m: Vec<f64>) -> Frame {
+    Frame {
+        origin: V3 { x: m[3], y: m[7], z: m[11] },
+        x: V3 { x: m[0], y: m[4], z: m[8] },
+        y: V3 { x: m[1], y: m[5], z: m[9] },
+        z: V3 { x: m[2], y: m[6], z: m[10] },
+    }
+}
+
+/// `math.isclose` without a relative tolerance.
+fn is_near(a: f64, b: f64, limit: f64) -> bool { a == b || (a - b).abs() <= limit }
+
+fn is_near3(a: V3, b: V3) -> bool { is_near(a.x, b.x, 1e-9) && is_near(a.y, b.y, 1e-9) && is_near(a.z, b.z, 1e-9) }
+
+fn is_same_frame(a: Frame, b: Frame) -> bool { is_near3(a.origin, b.origin) && is_near3(a.x, b.x) && is_near3(a.y, b.y) && is_near3(a.z, b.z) }
+
+/// The exact product of two numbers as a rounded part and its error.
+fn split_product(x: f64, y: f64) -> (f64, f64) {
+    let p = x * y
+    let a = 134217729.0 * x
+    let xh = a - (a - x)
+    let xl = x - xh
+    let b = 134217729.0 * y
+    let yh = b - (b - y)
+    let yl = y - yh
+    (p, ((xh * yh - p) + xh * yl + xl * yh) + xl * yl)
+}
+
+fn power_of_two(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+
+/// `math.hypot` as CPython computes it, which can differ from the C library in the last bit.
+pub fn hypot(items: [f64]) -> f64 {
+    let top = 0.0f64
+    for x in items { if x.abs() > top { top = x.abs() } }
+    if top == 0.0 || !top.is_finite() || items.len() < 2 { return top }
+    let e = ((top.to_bits() >> 52) & 2047).to_i64() - 1022
+    if e < -1021 {
+        let raised: Vec<f64> = []
+        for x in items { raised.push(x / 2.2250738585072014e-308) }
+        return 2.2250738585072014e-308 * hypot(raised)
+    }
+    // A single factor 2**-1024 would be subnormal, so the largest sizes scale in two steps.
+    let half = -(e / 2)
+    let first = power_of_two(half)
+    let second = power_of_two(-e - half)
+    let sum = 1.0f64
+    let low = 0.0f64
+    let lost = 0.0f64
+    for item in items {
+        let x = item.abs() * first * second
+        let p = split_product(x, x)
+        let s = sum + p.0
+        lost += (sum - s) + p.0
+        sum = s
+        low += p.1
+    }
+    let h = (sum - 1.0 + (low + lost)).sqrt()
+    let p = split_product(-h, h)
+    let s = sum + p.0
+    lost += (sum - s) + p.0
+    sum = s
+    low += p.1
+    h += (sum - 1.0 + (low + lost)) / (2.0 * h)
+    h / first / second
+}
+
+/// Python's `sum()` of floats, which carries the rounding errors along.
+pub fn sum(items: [f64]) -> f64 {
+    let high = 0.0f64
+    let low = 0.0f64
+    for x in items {
+        let t = high + x
+        if high.abs() >= x.abs() { low += (high - t) + x } else { low += (x - t) + high }
+        high = t
+    }
+    if low != 0.0 && low.is_finite() { high + low } else { high }
+}
+
+fn point_of(n: Native, k: u64, x: str, y: str) -> V2 fails { kit.doc.Stop } { V2 { x: number(n, k, x, 0.0)?, y: number(n, k, y, 0.0)? } }
+
+fn conic_axis(n: Native, k: u64) -> V2 fails { kit.doc.Stop } {
+    if n.xml.has(k, "MajorAxisX") { return V2 { x: number(n, k, "MajorAxisX", 1.0)?, y: number(n, k, "MajorAxisY", 0.0)? } }
+    let angle = number(n, k, "AngleXU", 0.0)?
+    if angle.is_finite() && !is_covered(angle) { fail kit.cfv.unported("angles beyond 1e8 radians") }
+    V2 { x: c_cos(angle), y: c_sin(angle) }
+}
+
+fn trim_of(n: Native, k: u64) -> Trim fails { kit.doc.Stop } { Trim { from: number(n, k, "StartAngle", 0.0)?, to: number(n, k, "EndAngle", 0.0)? } }
+
+fn read_conic(n: Native, node: u64, kind: Conic, tag: str, trimmed: bool) -> Geom fails { kit.doc.Stop } {
+    let .Some(k) = n.xml.child(node, tag) else { return .Native }
+    let center = point_of(n, k, "CenterX", "CenterY")?
+    let axis = conic_axis(n, k)?
+    let major = 0.0f64
+    let minor = 0.0f64
+    if kind is .Parabola { major = number(n, k, "Focal", 0.0)?.abs() } else {
+        major = number(n, k, "MajorRadius", 0.0)?.abs()
+        minor = number(n, k, "MinorRadius", 0.0)?.abs()
+    }
+    let trim: Option<Trim> = .None
+    if trimmed { trim = .Some(trim_of(n, k)?) }
+    .Conic { kind, center, axis, major, minor, trim }
+}
+
+fn read_spline(n: Native, node: u64, bezier: bool) -> Geom fails { kit.doc.Stop } {
+    let found = n.xml.child(node, "BSplineCurve")
+    if found.is_none() { found = n.xml.child(node, "BezierCurve") }
+    let .Some(k) = found else { return .Native }
+    let points: Vec<V2> = []
+    for p in n.xml.carrying(k, "X") { if n.xml.has(p, "Y") { points.push(point_of(n, p, "X", "Y")?) } }
+    if points.len() == 0 { return .Native }
+    let degree = if bezier { points.len().to_i64() - 1 } else { integer(n, k, "Degree", 3)? }
+    let knots: Vec<f64> = []
+    let counts: Vec<i64> = []
+    for p in n.xml.children(k, "Knot") {
+        knots.push(number(n, p, "Value", 0.0)?)
+        counts.push(integer(n, p, "Mult", 1)?)
+    }
+    let weights: Vec<f64> = []
+    for p in n.xml.children(k, "Pole") { weights.push(number(n, p, "Weight", 1.0)?) }
+    let periodic = kit.freecad.text.fold(if n.xml.has(k, "IsPeriodic") { n.xml.get(k, "IsPeriodic") } else { n.xml.get(k, "Periodic") })
+    .Spline { points: move points, degree: std.num.max(degree, 1), knots: move knots, counts: move counts, weights: move weights, periodic: periodic.eq("1") || periodic.eq("true") }
+}
+
+/// Decodes one stored sketch curve. What it does not know stays `Native`.
+fn read_geom(n: Native, node: u64) -> Geom fails { kit.doc.Stop } {
+    match n.xml.get(node, "type").to_owned() {
+        "Part::GeomLineSegment" => {
+            let .Some(k) = n.xml.child(node, "LineSegment") else { return .Native }
+            .Line { start: point_of(n, k, "StartX", "StartY")?, end: point_of(n, k, "EndX", "EndY")? }
+        }
+        "Part::GeomCircle" => {
+            let .Some(k) = n.xml.child(node, "Circle") else { return .Native }
+            .Circle { center: point_of(n, k, "CenterX", "CenterY")?, radius: number(n, k, "Radius", 0.0)?.abs() }
+        }
+        "Part::GeomArcOfCircle" => {
+            let .Some(k) = n.xml.child(node, "ArcOfCircle") else { return .Native }
+            .Arc { center: point_of(n, k, "CenterX", "CenterY")?, radius: number(n, k, "Radius", 0.0)?.abs(), trim: trim_of(n, k)? }
+        }
+        "Part::GeomPoint" => {
+            let found = n.xml.child(node, "GeomPoint")
+            if found.is_none() { found = n.xml.child(node, "Point") }
+            let .Some(k) = found else { return .Native }
+            .Point(point_of(n, k, "X", "Y")?)
+        }
+        "Part::GeomEllipse" => read_conic(n, node, .Ellipse, "Ellipse", false)?,
+        "Part::GeomArcOfEllipse" => read_conic(n, node, .Ellipse, "ArcOfEllipse", true)?,
+        "Part::GeomHyperbola" => read_conic(n, node, .Hyperbola, "Hyperbola", false)?,
+        "Part::GeomArcOfHyperbola" => read_conic(n, node, .Hyperbola, "ArcOfHyperbola", true)?,
+        "Part::GeomParabola" => read_conic(n, node, .Parabola, "Parabola", false)?,
+        "Part::GeomArcOfParabola" => read_conic(n, node, .Parabola, "ArcOfParabola", true)?,
+        "Part::GeomBSplineCurve" => read_spline(n, node, false)?,
+        "Part::GeomBezierCurve" => read_spline(n, node, true)?,
+        _ => .Native,
+    }
+}
+
+fn geom_kind(type_id: str) -> str {
+    match type_id {
+        "Part::GeomPoint" => "point",
+        "Part::GeomLine" | "Part::GeomLineSegment" => "line",
+        "Part::GeomCircle" => "circle",
+        "Part::GeomArcOfCircle" => "arc",
+        "Part::GeomEllipse" => "ellipse",
+        "Part::GeomArcOfEllipse" => "arc_ellipse",
+        "Part::GeomHyperbola" => "hyperbola",
+        "Part::GeomArcOfHyperbola" => "arc_hyperbola",
+        "Part::GeomParabola" => "parabola",
+        "Part::GeomArcOfParabola" => "arc_parabola",
+        "Part::GeomBezierCurve" => "bezier",
+        "Part::GeomBSplineCurve" => "spline",
+        "Part::GeomOffsetCurve" => "offset",
+        "Part::GeomTrimmedCurve" => "trimmed",
+        _ => "native",
+    }
+}
+
+/// Maps sketch coordinates from the stored plane onto Kit's principal plane.
+@derive(Copy)
+struct Reframe { xx: f64, xy: f64, tx: f64, yx: f64, yy: f64, ty: f64 }
+
+fn dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+fn reframe_between(source: Frame, target: Frame) -> Reframe {
+    let delta = V3 { x: source.origin.x - target.origin.x, y: source.origin.y - target.origin.y, z: source.origin.z - target.origin.z }
+    Reframe {
+        xx: dot(source.x, target.x), xy: dot(source.y, target.x), tx: dot(delta, target.x),
+        yx: dot(source.x, target.y), yy: dot(source.y, target.y), ty: dot(delta, target.y),
+    }
+}
+
+fn Reframe.point(r: Reframe, p: V2) -> V2 { V2 { x: r.xx * p.x + r.xy * p.y + r.tx, y: r.yx * p.x + r.yy * p.y + r.ty } }
+fn Reframe.direction(r: Reframe, p: V2) -> V2 { V2 { x: r.xx * p.x + r.xy * p.y, y: r.yx * p.x + r.yy * p.y } }
+fn Reframe.mirrors(r: Reframe) -> bool { r.xx * r.yy - r.xy * r.yx < 0.0 }
+
+fn Reframe.apply(r: Reframe, move g: Geom) -> Geom {
+    match move g {
+        .Point(at) => .Point(r.point(at)),
+        .Line { start, end } => .Line { start: r.point(start), end: r.point(end) },
+        .Circle { center, radius } => .Circle { center: r.point(center), radius },
+        .Arc { center, radius, trim } => {
+            let turn = r.yx.atan2(r.xx)
+            let moved = if r.mirrors() { Trim { from: turn - trim.to, to: turn - trim.from } } else { Trim { from: trim.from + turn, to: trim.to + turn } }
+            .Arc { center: r.point(center), radius, trim: moved }
+        }
+        .Conic { kind, center, axis, major, minor, trim } => {
+            let moved = trim
+            if trim is .Some(t) && r.mirrors() { moved = .Some(Trim { from: -t.to, to: -t.from }) }
+            .Conic { kind, center: r.point(center), axis: r.direction(axis), major, minor, trim: moved }
+        }
+        .Spline { points, degree, knots, counts, weights, periodic } => {
+            let mapped: Vec<V2> = []
+            for p in points { mapped.push(r.point(p)) }
+            .Spline { points: move mapped, degree, knots, counts, weights, periodic }
+        }
+        .Native => .Native,
+    }
+}
+
+fn trimmed(name: str, move fields: Vec<kit.doc.Field>, trim: Option<Trim>) -> kit.doc.Node {
+    if trim is .Some(t) {
+        fields.push(kit.doc.f("start_angle", kit.doc.real(t.from)))
+        fields.push(kit.doc.f("end_angle", kit.doc.real(t.to)))
+        return kit.doc.record("Arc${name}Geometry", move fields)
+    }
+    kit.doc.record("${name}Geometry", move fields)
+}
+
+fn geom_node(n: Native, node: u64, g: Geom) -> kit.doc.Node {
+    match g {
+        .Point(at) => kit.doc.record("PointGeometry", [kit.doc.f("point", v2(at))]),
+        .Line { start, end } => kit.doc.record("LineGeometry", [kit.doc.f("end", v2(end)), kit.doc.f("start", v2(start))]),
+        .Circle { center, radius } => kit.doc.record("CircleGeometry", [kit.doc.f("center", v2(center)), kit.doc.f("radius", kit.doc.real(radius))]),
+        .Arc { center, radius, trim } => kit.doc.record("ArcGeometry", [
+            kit.doc.f("center", v2(center)), kit.doc.f("radius", kit.doc.real(radius)),
+            kit.doc.f("start_angle", kit.doc.real(trim.from)), kit.doc.f("end_angle", kit.doc.real(trim.to)),
+        ]),
+        .Conic { kind, center, axis, major, minor, trim } => {
+            if kind is .Parabola {
+                return trimmed("Parabola", [kit.doc.f("center", v2(center)), kit.doc.f("axis", v2(axis)), kit.doc.f("focal_length", kit.doc.real(major))], trim)
+            }
+            trimmed(if kind is .Ellipse { "Ellipse" } else { "Hyperbola" }, [
+                kit.doc.f("center", v2(center)), kit.doc.f("major_axis", v2(axis)),
+                kit.doc.f("major_radius", kit.doc.real(major)), kit.doc.f("minor_radius", kit.doc.real(minor)),
+            ], trim)
+        }
+        .Spline { points, degree, knots, counts, weights, periodic } => {
+            let control: Vec<kit.doc.Node> = []
+            for p in points { control.push(v2(p)) }
+            let repeats: Vec<kit.doc.Node> = []
+            for c in counts { repeats.push(kit.doc.signed(c)) }
+            kit.doc.record("SplineGeometry", [
+                kit.doc.f("control_points", kit.doc.tuple(move control)), kit.doc.f("degree", kit.doc.signed(degree)), kit.doc.f("knots", reals(knots)),
+                kit.doc.f("multiplicities", kit.doc.tuple(move repeats)), kit.doc.f("weights", reals(weights)), kit.doc.f("periodic", kit.doc.yes(periodic)),
+            ])
+        }
+        .Native => {
+            let type_id = n.xml.get(node, "type").to_owned()
+            if type_id.len() == 0 { type_id = "unknown" }
+            kit.doc.record("NativeGeometry", [kit.doc.f("format_id", kit.doc.text("freecad.fcstd")), kit.doc.f("entity_type", kit.doc.text(type_id)), kit.doc.f("data", elem(n.xml, node))])
+        }
+    }
+}
+
+test "hypot and sum follow CPython" {
+    assert hypot([3.0f64, 4.0]) == 5.0
+    assert hypot([1e308f64, 1e308]) == 1.4142135623730951e308
+    assert hypot([5e-324f64, 5e-324]) == 5e-324
+    assert sum([1e16f64, 1.0, -1e16]) == 1.0
+}

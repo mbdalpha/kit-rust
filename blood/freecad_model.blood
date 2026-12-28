@@ -1,0 +1,475 @@
+namespace kit.freecad
+
+const DOCUMENT: str = "Document.xml"
+
+pub struct Prop { name: str, node: u64 }
+
+/// One FreeCAD object: its declaration joined with its stored properties.
+pub struct Obj {
+    name: str
+    type_id: str
+    index: u64
+    object_id: str
+    touched: bool
+    deps: Vec<str>
+    extensions: Vec<u64>
+    transient: Vec<u64>
+    props: Vec<Prop>
+}
+
+pub struct Native {
+    xml: kit.freecad.xml.Xml
+    objs: Vec<Obj>
+    by_name: Map<str, u64>
+    /// Referenced archive entries, in archive order.
+    order: Vec<str>
+    entries: Map<str, Vec<u8>>
+    xml_size: u64
+}
+
+/// The adapter turns every reading error into its own class, so one kind serves all of them.
+fn bad(message: str) -> kit.doc.Stop { kit.doc.Stop.Failed { kind: "FreeCadAdapterA", message: message.clone() } }
+
+/// Refuses a stored count that differs from what the document holds.
+fn check_count(x: kit.freecad.xml.Xml, node: u64, keys: [str], actual: u64, label: str) fails { kit.doc.Stop } {
+    for key in keys {
+        if x.at(node, key) is .Some(value) {
+            let read = kit.freecad.text.whole(x.str(value))?
+            if read is .Bad { fail bad("FreeCAD $label count is invalid") }
+            if !(read is .Value(n) && n == actual.to_i64()) { fail bad("FreeCAD $label count does not match its data") }
+            return
+        }
+    }
+}
+
+fn check_doctype(d: [u8]) fails { kit.doc.Stop } {
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find(d, at, d.len(), b"<!")
+        if at == d.len() { return }
+        let word = b"doctype"
+        let same = at + 9 <= d.len()
+        if same { for k in 0..7 { if (d[at + 2 + k] | 32) != word[k] { same = false } } }
+        if same { fail bad("untrusted XML must not declare a doctype") }
+        at += 2
+    }
+}
+
+fn check_tree(x: kit.freecad.xml.Xml) -> i64 fails { kit.doc.Stop } {
+    if !x.is_tag(0, "Document") { fail bad("FreeCAD Document.xml has an invalid root") }
+    let many = x.elems.len() > 2000000
+    let deep = x.deepest > 256
+    if many && deep { fail kit.cfv.unported("a document beyond both XML limits") }
+    if many { fail bad("FreeCAD Document.xml node count exceeds safe limits") }
+    if deep { fail bad("FreeCAD Document.xml nesting exceeds safe limits") }
+    match kit.freecad.text.whole(x.get(0, "SchemaVersion"))? {
+        .Bad => fail bad("FreeCAD Document.xml schema version is invalid"),
+        .Huge => fail kit.cfv.unported("a schema version beyond 64 bits"),
+        .Value(v) => {
+            if v < 2 { fail bad("FreeCAD Document.xml schema version is not supported") }
+            v
+        }
+    }
+}
+
+struct Graph { objects: u64, data: u64 }
+
+/// Schema 2 calls objects features. Python adds a copy under the newer names and reads that.
+fn add_modern_graph(mut x: kit.freecad.xml.Xml) fails { kit.doc.Stop } {
+    let .Some(declared) = x.child(0, "Features") else { fail bad("FreeCAD Document.xml has no object graph") }
+    let .Some(stored) = x.child(0, "FeatureData") else { fail bad("FreeCAD Document.xml has no object graph") }
+    let features = x.children(declared, "Feature")
+    let bodies = x.children(stored, "Feature")
+    check_count(x, declared, ["Count", "count"], features.len(), "feature")?
+    check_count(x, stored, ["Count", "count"], bodies.len(), "feature data")?
+    if x.child(0, "Objects").is_some() || x.child(0, "ObjectData").is_some() { fail kit.cfv.unported("a schema 2 document that also holds newer objects") }
+    let objects = x.open("Objects", [("Count".clone(), "${features.len()}"), ("Dependencies".clone(), "0".clone())])
+    let last: u64 = 0
+    for i in 0..features.len() {
+        let type_id = x.get(features[i], "type").to_owned()
+        let name = x.get(features[i], "name").to_owned()
+        let at = x.open("Object", [("type".clone(), move type_id), ("name".clone(), move name), ("id".clone(), "${i + 1}")])
+        x.close(at)
+        if last > 0 { x.elems[last].next = at.to_u32() }
+        last = at
+    }
+    x.close(objects)
+    let data = x.open("ObjectData", [("Count".clone(), "${bodies.len()}")])
+    last = 0
+    for body in bodies {
+        let name = x.get(body, "name").to_owned()
+        let at = x.open("Object", [("name".clone(), move name)])
+        x.copy_below(body)
+        x.close(at)
+        if last > 0 { x.elems[last].next = at.to_u32() }
+        last = at
+    }
+    x.close(data)
+    x.link_last(0, objects)
+    x.elems[objects].next = data.to_u32()
+    x.close(0)
+}
+
+fn find_graph(mut x: kit.freecad.xml.Xml, schema: i64) -> Graph fails { kit.doc.Stop } {
+    if schema == 2 { add_modern_graph(mut x)? }
+    if x.child(0, "Objects") is .Some(objects) && x.child(0, "ObjectData") is .Some(data) { return Graph { objects, data } }
+    fail bad("FreeCAD Document.xml has no object graph")
+}
+
+fn is_identifier(name: str) -> bool {
+    let d: [u8] = name
+    if d.len() == 0 || (d[0] >= '0' && d[0] <= '9') { return false }
+    for b in d {
+        let low = b | 32
+        if !((low >= 'a' && low <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+fn read_declarations(x: kit.freecad.xml.Xml, objects: u64, mut n: Native) fails { kit.doc.Stop } {
+    let nodes = x.children(objects, "Object")
+    check_count(x, objects, ["Count", "count"], nodes.len(), "object")?
+    let ids: Set<str> = Set.new()
+    for node in nodes {
+        let name = x.get(node, "name").to_owned()
+        let type_id = x.get(node, "type").to_owned()
+        let id = x.get(node, "id").to_owned()
+        if name.len() == 0 || type_id.len() == 0 || n.by_name.contains_str(name) { fail bad("FreeCAD object declarations are malformed") }
+        if !is_identifier(name) { fail bad("FreeCAD object name is unsafe or invalid") }
+        if id.len() > 0 && !ids.insert(id.clone()) { fail bad("FreeCAD object declarations contain duplicate ids") }
+        let index = n.objs.len()
+        n.by_name.insert(name.clone(), index)
+        n.objs.push(Obj {
+            name: move name, type_id: move type_id, index, object_id: move id, touched: x.get(node, "Touched").eq("1"),
+            deps: [], extensions: [], transient: [], props: [],
+        })
+    }
+}
+
+/// Checks every object's stored data and returns the node of each by object index.
+fn read_data(x: kit.freecad.xml.Xml, data: u64, n: Native) -> Vec<u64> fails { kit.doc.Stop } {
+    let nodes = x.children(data, "Object")
+    check_count(x, data, ["Count", "count"], nodes.len(), "object data")?
+    let seen: Set<str> = Set.new()
+    let found: Vec<u64> = []
+    for _ in 0..n.objs.len() { found.push(0) }
+    let unknown = false
+    for node in nodes {
+        let name = x.get(node, "name").to_owned()
+        if name.len() == 0 || !seen.insert(name.clone()) { fail bad("FreeCAD object data contains duplicate names") }
+        let .Some(props) = x.child(node, "Properties") else { fail bad("FreeCAD object ${kit.freecad.text.repr(name)} has no properties") }
+        check_count(x, props, ["Count", "count"], x.children(props, "Property").len(), "property")?
+        check_count(x, props, ["TransientCount"], x.children(props, "_Property").len(), "transient property")?
+        if n.by_name.get_view_str(name) is .Some(i) { found[i.to_owned()] = node } else { unknown = true }
+    }
+    if unknown || seen.len() != n.objs.len() { fail bad("FreeCAD object declarations and data do not match") }
+    move found
+}
+
+fn read_dependencies(x: kit.freecad.xml.Xml, objects: u64, mut n: Native) fails { kit.doc.Stop } {
+    let seen: Set<str> = Set.new()
+    for node in x.children(objects, "ObjectDeps") {
+        let name = x.get(node, "Name").to_owned()
+        let names: Vec<str> = []
+        for dep in x.children(node, "Dep") { names.push(x.get(dep, "Name").to_owned()) }
+        let owner: Option<u64> = .None
+        if n.by_name.get_view_str(name) is .Some(i) { owner = .Some(i.to_owned()) }
+        let .Some(index) = owner else { fail bad("FreeCAD dependency graph is malformed") }
+        if !seen.insert(name.clone()) { fail bad("FreeCAD dependency graph is malformed") }
+        for dep in names { if !n.by_name.contains_str(dep) { fail bad("FreeCAD dependency graph has missing objects") } }
+        check_count(x, node, ["Count", "count"], names.len(), "dependency")?
+        n.objs[index].deps = move names
+    }
+}
+
+/// Archive entries that the document points at, in archive order.
+fn referenced(x: kit.freecad.xml.Xml, zip: kit.freecad.zip.Zip) -> Vec<str> fails { kit.doc.Stop } {
+    let names: Set<str> = Set.new()
+    let missing: Vec<str> = []
+    for node in x.carrying(0, "file") {
+        if x.is_tag(node, "XLink") { continue }
+        let name = x.get(node, "file").to_owned()
+        if name.len() == 0 || names.contains(name) { continue }
+        kit.freecad.zip.check_name(name)?
+        if zip.find(name).is_none() { missing.push(name.clone()) }
+        let _ = names.insert(move name)
+    }
+    if missing.len() > 0 {
+        missing.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+        let list = ""
+        for name in missing {
+            if list.len() > 0 { list.push(", ") }
+            list.push(name)
+        }
+        fail bad("FCStd archive is missing referenced data: $list")
+    }
+    let order: Vec<str> = []
+    for member in zip.members { if names.contains(member.name) { order.push(member.name.clone()) } }
+    move order
+}
+
+fn read_properties(x: kit.freecad.xml.Xml, node: u64, mut o: Obj) fails { kit.doc.Stop } {
+    let .Some(props) = x.child(node, "Properties") else { return }
+    o.extensions = x.under(node, "Extensions", "Extension")
+    o.transient = x.children(props, "_Property")
+    let seen: Set<str> = Set.new()
+    for prop in x.children(props, "Property") {
+        let name = x.get(prop, "name").to_owned()
+        if name.len() == 0 || !seen.insert(name.clone()) { fail bad("FreeCAD object ${kit.freecad.text.repr(o.name)} has malformed properties") }
+        o.props.push(Prop { name: move name, node: prop })
+    }
+}
+
+/// The manifest a Kit-written archive carries. It is a Kit interchange document, so reading it
+/// needs the JSON document loader.
+fn read_manifest() -> kit.doc.Stop { kit.cfv.unported("FreeCAD files that embed a Kit interchange document") }
+
+/// Finds out whether the archive embeds a Kit document, with Python's checks on how it is stored.
+fn check_manifest(x: kit.freecad.xml.Xml, zip: kit.freecad.zip.Zip) fails { kit.doc.Stop } {
+    let damaged = "embedded Kit interchange document is corrupt"
+    let values: Vec<str> = ["", "", ""]
+    let counts: Vec<u64> = [0, 0, 0]
+    for node in x.carrying(0, "name") {
+        if !x.is_tag(node, "Property") { continue }
+        let which: u64 = 3
+        match x.get(node, "name").to_owned() {
+            "KitManifestData" => { which = 0 }
+            "KitManifestEncoding" => { which = 1 }
+            "KitManifestSHA256" => { which = 2 }
+            _ => {}
+        }
+        if which == 3 { continue }
+        counts[which] += 1
+        if x.child(node, "String") is .Some(s) { values[which] = x.get(s, "value").to_owned() }
+    }
+    if counts[0] + counts[1] + counts[2] > 0 {
+        if counts[0] > 1 || counts[1] > 1 || counts[2] > 1 { fail bad(damaged) }
+        if values[0].len() == 0 || !values[1].eq("zlib+base64+utf-8") { fail bad(damaged) }
+        fail read_manifest()
+    }
+    if zip.find("interchange/document.json").is_some() { fail read_manifest() }
+}
+
+/// Reads the object graph. `with_entries` also unpacks every file the document points at.
+pub fn load(data: [u8], with_entries: bool) -> Native fails { kit.doc.Stop } {
+    let zip = kit.freecad.zip.open(data)?
+    let unreadable = "FCStd archive has no readable Document.xml"
+    let .Some(at) = zip.find(DOCUMENT) else { fail bad("FCStd archive has no safe Document.xml") }
+    let text = zip.read(data, at) catch {
+        kit.freecad.zip.Unreadable.Damaged => fail bad(unreadable),
+        kit.freecad.zip.Unreadable.Unported(why) => fail kit.cfv.unported(why),
+    }
+    check_doctype(text)?
+    let x = kit.freecad.xml.parse(text) catch {
+        kit.freecad.xml.Malformed {} => fail bad(unreadable),
+        _ => ?,
+    }
+    let schema = check_tree(x)?
+    let graph = find_graph(mut x, schema)?
+    let n = Native { xml: kit.freecad.xml.empty(), objs: [], by_name: Map.new(), order: [], entries: Map.new(), xml_size: text.len() }
+    read_declarations(x, graph.objects, mut n)?
+    let nodes = read_data(x, graph.data, n)?
+    read_dependencies(x, graph.objects, mut n)?
+    n.order = referenced(x, zip)?
+    check_manifest(x, zip)?
+    for i in 0..n.objs.len() { read_properties(x, nodes[i], mut n.objs[i])? }
+    if with_entries {
+        for name in n.order {
+            let bytes = zip.read(data, zip.find(name) ?? 0) catch {
+                kit.freecad.zip.Unreadable.Damaged => fail bad("FCStd archive contains unreadable referenced data"),
+                kit.freecad.zip.Unreadable.Unported(why) => fail kit.cfv.unported(why),
+            }
+            n.entries.insert(name.clone(), move bytes)
+        }
+    }
+    n.xml = move x
+    move n
+}
+
+pub fn Obj.prop(o: Obj, name: str) -> Option<u64> {
+    for p in o.props { if p.name.eq(name) { return .Some(p.node) } }
+    .None
+}
+
+pub fn Obj.has(o: Obj, name: str) -> bool { o.prop(name).is_some() }
+
+/// The first `tag` below the property `name`.
+fn part(n: Native, o: Obj, name: str, tag: str) -> Option<u64> {
+    if o.prop(name) is .Some(node) { return n.xml.child(node, tag) }
+    .None
+}
+
+fn number(n: Native, node: u64, key: str, fallback: f64) -> f64 fails { kit.doc.Stop } {
+    if n.xml.at(node, key) is .Some(s) {
+        if kit.freecad.text.float(n.xml.str(s))? is .Some(x) && x.is_finite() { return x }
+    }
+    fallback
+}
+
+fn integer(n: Native, node: u64, key: str, fallback: i64) -> i64 fails { kit.doc.Stop } {
+    if n.xml.at(node, key) is .Some(s) {
+        match kit.freecad.text.whole(n.xml.str(s))? {
+            .Value(v) => return v,
+            .Huge => fail kit.cfv.unported("whole numbers beyond 64 bits"),
+            .Bad => {}
+        }
+    }
+    fallback
+}
+
+/// A stored text property, or none when it is missing.
+fn stored(n: Native, o: Obj, name: str) -> Option<str> {
+    if part(n, o, name, "String") is .Some(node) && n.xml.at(node, "value") is .Some(s) { return .Some(n.xml.str(s).to_owned()) }
+    .None
+}
+
+fn string(n: Native, o: Obj, name: str) -> str { stored(n, o, name) ?? "" }
+
+fn label(n: Native, o: Obj) -> str { stored(n, o, "Label") ?? o.name.clone() }
+
+fn is_true(value: str) -> bool {
+    let v = kit.freecad.text.fold(value)
+    v.eq("1") || v.eq("true") || v.eq("yes")
+}
+
+fn flag(n: Native, o: Obj, name: str, fallback: bool) -> bool {
+    if part(n, o, name, "Bool") is .Some(node) { return is_true(n.xml.get(node, "value")) }
+    fallback
+}
+
+fn float(n: Native, o: Obj, name: str, fallback: f64) -> f64 fails { kit.doc.Stop } {
+    if part(n, o, name, "Float") is .Some(node) { return number(n, node, "value", fallback)? }
+    fallback
+}
+
+fn choice_index(n: Native, o: Obj, name: str, fallback: i64) -> i64 fails { kit.doc.Stop } {
+    if part(n, o, name, "Integer") is .Some(node) { return integer(n, node, "value", fallback)? }
+    fallback
+}
+
+fn link(n: Native, o: Obj, name: str) -> str {
+    let .Some(node) = o.prop(name) else { return "" }
+    if n.xml.child(node, "Link") is .Some(k) { return n.xml.get(k, "value").to_owned() }
+    if n.xml.child(node, "LinkSub") is .Some(k) { return n.xml.get(k, "value").to_owned() }
+    if n.xml.child(node, "XLink") is .Some(k) { return n.xml.get(k, "name").to_owned() }
+    ""
+}
+
+fn link_list(n: Native, o: Obj, name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(node) = o.prop(name) else { return move names }
+    let paths: [(str, str, str); 3] = [("LinkList", "Link", "value"), ("XLinkList", "XLink", "name"), ("LinkSubList", "Link", "obj")]
+    for path in paths {
+        for k in n.xml.under(node, path.0, path.1) {
+            let name = n.xml.get(k, path.2).to_owned()
+            if name.len() > 0 { names.push(move name) }
+        }
+    }
+    move names
+}
+
+fn proxy_class(n: Native, o: Obj) -> str {
+    if part(n, o, "Proxy", "Python") is .Some(node) { return n.xml.get(node, "class").to_owned() }
+    ""
+}
+
+pub struct Formula { path: str, source: str }
+
+/// The object's expressions by property path. A later entry replaces an earlier one in place.
+fn expressions(n: Native, o: Obj) -> Vec<Formula> {
+    let found: Vec<Formula> = []
+    let .Some(node) = o.prop("ExpressionEngine") else { return move found }
+    for k in n.xml.under(node, "ExpressionEngine", "Expression") {
+        let path = without_dots(n.xml.get(k, "path"))
+        let source = n.xml.get(k, "expression").to_owned()
+        if path.len() == 0 || source.len() == 0 { continue }
+        let known = false
+        for f in mut found {
+            if f.path.eq(path) {
+                f.source = source.clone()
+                known = true
+            }
+        }
+        if !known { found.push(Formula { path: move path, source: move source }) }
+    }
+    move found
+}
+
+fn without_dots(path: str) -> str {
+    let d: [u8] = path
+    let from: u64 = 0
+    while from < d.len() && d[from] == '.' { from += 1 }
+    path[from..].clone()
+}
+
+fn formula(all: Vec<Formula>, path: str) -> str {
+    for f in all { if f.path.eq(path) { return f.source.clone() } }
+    ""
+}
+
+fn attribute_node(n: Native, node: u64, name: str) -> kit.doc.Node {
+    let value = n.xml.get(node, name).to_owned()
+    kit.doc.text(value)
+}
+
+/// One XML element as Python Kit keeps it in attributes.
+fn elem(x: kit.freecad.xml.Xml, i: u64) -> kit.doc.Node {
+    let fields: Vec<kit.doc.Field> = [kit.doc.f("attributes", attributes(x, i))]
+    let kids: Vec<kit.doc.Node> = []
+    let at = x.first(i)
+    while at is .Some(k) {
+        kids.push(elem(x, k))
+        at = x.next(k)
+    }
+    if kids.len() > 0 { fields.push(kit.doc.f("children", kit.doc.Node.List(move kids))) }
+    let tag = x.tag(i).to_owned()
+    fields.push(kit.doc.f("tag", kit.doc.text(tag)))
+    let text = kit.freecad.text.strip(x.text(i)).to_owned()
+    if text.len() > 0 { fields.push(kit.doc.f("text", kit.doc.text(text))) }
+    kit.doc.Node.Dict(move fields)
+}
+
+fn attributes(x: kit.freecad.xml.Xml, i: u64) -> kit.doc.Node {
+    let e = x.elems[i]
+    let fields: Vec<kit.doc.Field> = []
+    for k in e.attrs.to_u64()..e.attrs_end.to_u64() { 
+        let key = x.str(x.attrs[k].key).to_owned()
+        let value = x.str(x.attrs[k].value).to_owned()
+        fields.push(kit.doc.Field { key: move key, value: kit.doc.Node.Text(move value) })
+    }
+    kit.doc.dict(move fields)
+}
+
+fn elems(x: kit.freecad.xml.Xml, nodes: Vec<u64>) -> kit.doc.Node {
+    let items: Vec<kit.doc.Node> = []
+    for k in nodes { items.push(elem(x, k)) }
+    kit.doc.Node.List(move items)
+}
+
+fn texts(items: Vec<str>) -> kit.doc.Node {
+    let nodes: Vec<kit.doc.Node> = []
+    for s in items { nodes.push(kit.doc.text(s)) }
+    kit.doc.Node.List(move nodes)
+}
+
+/// Everything FreeCAD stored about one object.
+fn snapshot(n: Native, o: Obj) -> kit.doc.Node {
+    let props: Vec<kit.doc.Field> = []
+    let names: Vec<str> = []
+    for p in o.props {
+        names.push(p.name.clone())
+        props.push(kit.doc.f(p.name, elem(n.xml, p.node)))
+    }
+    kit.doc.Node.Dict([
+        kit.doc.f("dependencies", texts(o.deps)),
+        kit.doc.f("extensions", elems(n.xml, o.extensions)),
+        kit.doc.f("name", kit.doc.text(o.name)),
+        kit.doc.f("object_id", kit.doc.text(o.object_id)),
+        kit.doc.f("order", kit.doc.int(o.index)),
+        kit.doc.f("properties", kit.doc.dict(move props)),
+        kit.doc.f("property_order", texts(names)),
+        kit.doc.f("touched", kit.doc.yes(o.touched)),
+        kit.doc.f("transient_properties", elems(n.xml, o.transient)),
+        kit.doc.f("type_id", kit.doc.text(o.type_id)),
+    ])
+}

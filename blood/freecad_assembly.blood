@@ -1,0 +1,475 @@
+namespace kit.freecad
+
+/// What an external link property points at.
+struct Linked { file: str, stamp: str, name: str, parts: Vec<str> }
+
+fn read_xlink(n: Native, o: Obj, prop: str) -> Linked {
+    let found = Linked { file: "", stamp: "", name: "", parts: [] }
+    let .Some(k) = part(n, o, prop, "XLink") else { return move found }
+    for s in n.xml.children(k, "Sub") { found.parts.push(n.xml.get(s, "value").to_owned()) }
+    found.name = n.xml.get(k, "name").to_owned()
+    found.file = n.xml.get(k, "file").to_owned()
+    found.stamp = n.xml.get(k, "stamp").to_owned()
+    if found.parts.len() == 0 && found.name.len() > 0 { found.parts.push("") }
+    move found
+}
+
+fn linked_node(l: Linked) -> kit.doc.Node {
+    kit.doc.Node.Dict([kit.doc.f("file", kit.doc.text(l.file)), kit.doc.f("name", kit.doc.text(l.name)), kit.doc.f("stamp", kit.doc.text(l.stamp)), kit.doc.f("subelements", texts(l.parts))])
+}
+
+/// The property through which an object stands for another one, or empty text.
+fn link_property(n: Native, o: Obj) -> str {
+    if part(n, o, "LinkedObject", "XLink").is_some() { return "LinkedObject" }
+    let marker = "${o.type_id} ${proxy_class(n, o)}"
+    for k in o.extensions {
+        marker.push(" ")
+        marker.push(n.xml.get(k, "type"))
+    }
+    if !kit.freecad.text.fold(marker).contains("link") { return "" }
+    let only = ""
+    let count: u64 = 0
+    for p in o.props {
+        if n.xml.child(p.node, "XLink").is_none() || p.name.eq("Reference1") || p.name.eq("Reference2") || p.name.eq("ObjectToGround") { continue }
+        if kit.freecad.text.fold(p.name).contains("link") { return p.name.clone() }
+        only = p.name.clone()
+        count += 1
+    }
+    if count == 1 { only } else { "" }
+}
+
+fn is_link(n: Native, o: Obj) -> bool { link_property(n, o).len() > 0 }
+fn linked_object(n: Native, o: Obj) -> Linked { read_xlink(n, o, link_property(n, o)) }
+fn is_assembly_link(n: Native, o: Obj) -> bool { is_link(n, o) && o.has("Group") && o.has("Rigid") }
+
+fn is_grounded(n: Native, o: Obj) -> bool { o.has("ObjectToGround") || kit.freecad.text.fold(proxy_class(n, o)).contains("groundedjoint") }
+
+fn is_joint(n: Native, o: Obj) -> bool {
+    if is_grounded(n, o) { return true }
+    if !o.has("Reference1") && !o.has("Reference2") { return false }
+    o.has("JointType") || o.has("MateType") || kit.freecad.text.fold("${o.type_id} ${proxy_class(n, o)}").contains("joint")
+}
+
+/// The object that owns the document's assembly.
+fn assembly_root(n: Native) -> Option<u64> {
+    for o in n.objs { if o.type_id.eq("Assembly::AssemblyObject") { return .Some(o.index) } }
+    let links: Vec<bool> = []
+    let any = false
+    for o in n.objs {
+        let is_one = is_link(n, o)
+        links.push(is_one)
+        any = any || is_one
+    }
+    if !any { return .None }
+    let grouped: Set<str> = Set.new()
+    for o in n.objs { for name in link_list(n, o, "Group") { let _ = grouped.insert(name.clone()) } }
+    let best: Option<u64> = .None
+    let top: [u64; 4] = [0, 0, 0, 0]
+    for o in n.objs {
+        if links[o.index] || is_joint(n, o) { continue }
+        let count: u64 = 0
+        let nested: u64 = 0
+        for name in link_list(n, o, "Group") {
+            if n.by_name.get_view_str(name) is .Some(k) && links[k.to_owned()] {
+                count += 1
+                if is_assembly_link(n, n.objs[k.to_owned()]) { nested += 1 }
+            }
+        }
+        if count == 0 { continue }
+        let marked = kit.freecad.text.fold("${o.type_id} ${proxy_class(n, o)} ${string(n, o, "Type")}").contains("assembly")
+        let score: [u64; 4] = [if marked { 1 } else { 0 }, if grouped.contains(o.name) { 0 } else { 1 }, nested, count]
+        let is_better = best.is_none()
+        if !is_better { for i in 0..4 { if score[i] != top[i] {
+            is_better = score[i] > top[i]
+            break
+        } } }
+        if is_better {
+            best = .Some(o.index)
+            top = score
+        }
+    }
+    best
+}
+
+fn joint_group(n: Native) -> Option<u64> {
+    for o in n.objs { if o.type_id.eq("Assembly::JointGroup") { return .Some(o.index) } }
+    let found: Option<u64> = .None
+    let count: u64 = 0
+    for o in n.objs {
+        let members: u64 = 0
+        let joints: u64 = 0
+        for name in link_list(n, o, "Group") {
+            let .Some(k) = n.by_name.get_view_str(name) else { continue }
+            members += 1
+            if is_joint(n, n.objs[k.to_owned()]) { joints += 1 }
+        }
+        if joints == 0 { continue }
+        if joints == members || kit.freecad.text.fold("${o.type_id} ${proxy_class(n, o)}").contains("jointgroup") {
+            found = .Some(o.index)
+            count += 1
+        }
+    }
+    if count == 1 { found } else { .None }
+}
+
+/// The links that become component instances, in order.
+fn component_links(n: Native, root: u64) -> Vec<u64> {
+    let links: Vec<u64> = []
+    let grouped: Set<str> = Set.new()
+    for name in link_list(n, n.objs[root], "Group") {
+        let .Some(k) = n.by_name.get_view_str(name) else { continue }
+        if !is_link(n, n.objs[k.to_owned()]) { continue }
+        links.push(k.to_owned())
+        let _ = grouped.insert(name.clone())
+    }
+    let listed = links.len() > 0
+    for o in n.objs {
+        if grouped.contains(o.name) || !is_link(n, o) { continue }
+        if !listed || linked_object(n, o).file.len() > 0 { links.push(o.index) }
+    }
+    move links
+}
+
+/// `PurePosixPath(path).as_posix()`.
+fn posix_path(path: str) -> str {
+    if path.len() == 0 { return "" }
+    let lead = if path.starts_with("//") && !path.starts_with("///") { "//" } else if path.starts_with("/") { "/" } else { "" }
+    let out = lead.clone()
+    let first = true
+    for piece in path.split("/") {
+        if piece.len() == 0 || piece.eq(".") { continue }
+        if !first { out.push("/") }
+        out.push(piece)
+        first = false
+    }
+    if out.len() == 0 { "." } else { out }
+}
+
+fn matrix_node(m: Vec<f64>) -> kit.doc.Node { kit.doc.record("Matrix4", [kit.doc.f("values", reals(m))]) }
+
+fn definition_node(id: str, name: str, is_assembly: bool, document: str, move bodies: kit.doc.Node, file: str, sha256: str, native_id: str, move attributes: Vec<kit.doc.Field>) -> kit.doc.Node {
+    kit.doc.record("ComponentDefinition", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("kind", kit.doc.choice("ComponentKind", if is_assembly { "assembly" } else { "part" })),
+        kit.doc.f("document_id", kit.doc.text(document)), kit.doc.f("configuration_name", kit.doc.text("")), kit.doc.f("configuration_id", kit.doc.text("")),
+        kit.doc.f("bounding_box", kit.doc.none()), kit.doc.f("body_ids", move bodies), kit.doc.f("mesh_ids", kit.doc.empty()), kit.doc.f("source_path", kit.doc.text(file)),
+        kit.doc.f("source_format_id", kit.doc.text(if document.len() > 0 { "freecad.fcstd" } else { "" })), kit.doc.f("source_sha256", kit.doc.text(sha256)),
+        kit.doc.f("provenance", provenance(native_id)), kit.doc.f("attributes", kit.doc.dict(move attributes)),
+    ])
+}
+
+fn configuration_node(id: str, name: str, active: bool, parent: str, suppressed: Vec<str>, move attributes: Vec<kit.doc.Field>) -> kit.doc.Node {
+    kit.doc.record("Configuration", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("active", kit.doc.yes(active)), kit.doc.f("parent_id", text_or_null(parent)),
+        kit.doc.f("overrides", kit.doc.empty()), kit.doc.f("suppressed_feature_ids", text_tuple(suppressed)), kit.doc.f("attributes", kit.doc.dict(move attributes)),
+    ])
+}
+
+/// The snapshot of a named object, or an empty mapping when the document does not hold it.
+fn snapshot_of(n: Native, name: str) -> kit.doc.Node {
+    if n.by_name.get_view_str(name) is .Some(k) { return snapshot(n, n.objs[k.to_owned()]) }
+    kit.doc.dict([])
+}
+
+/// A document for a component that lives in the same file. It holds the component's own shape.
+fn component_document(n: Native, shapes: Vec<Shape>, target: str, name: str, identity: str, digest: str, sha256: str) -> kit.doc.Doc {
+    let step = "freecad:component-feature:$digest"
+    let payloads: Vec<kit.doc.Node> = []
+    let ids: Vec<str> = []
+    let sums = ""
+    for s in shapes {
+        if !s.owner.eq(target) || !s.prop.eq("Shape") { continue }
+        let id = "${s.id}:component:$digest"
+        payloads.push(shape_node(n, s, id, step, sha256))
+        ids.push(move id)
+        sums.push(s.sha256)
+    }
+    let has_shape = ids.len() > 0
+    let own = kit.doc.sha256_hex(sums)
+    let feature = kit.doc.record("FeatureStep", [
+        kit.doc.f("id", kit.doc.text(step)), kit.doc.f("name", kit.doc.text(name)), kit.doc.f("kind", kit.doc.choice("FeatureKind", if has_shape { "imported" } else { "native" })),
+        kit.doc.f("order", kit.doc.int(0)), kit.doc.f("input_feature_ids", kit.doc.empty()), kit.doc.f("sketch_id", kit.doc.none()), kit.doc.f("parameter_ids", kit.doc.empty()),
+        kit.doc.f("operation", kit.doc.none()), kit.doc.f("definition", kit.doc.none()), kit.doc.f("selection_ids", kit.doc.empty()), kit.doc.f("suppressed", kit.doc.yes(false)),
+        kit.doc.f("configuration_states", kit.doc.empty()), kit.doc.f("provenance", provenance(target)), kit.doc.f("output_body_ids", kit.doc.empty()),
+        kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("brep_payload_ids", texts(ids)), kit.doc.f("freecad", snapshot_of(n, target))])),
+    ])
+    kit.doc.Doc {
+        data: [], assembly: kit.doc.none(), bodies: [], digest_payloads: .Some(payloads.len()), payloads: move payloads,
+        caps: kit.doc.Caps { brep: has_shape, configurations: true, native_payloads: has_shape, history: !has_shape, provenance: true, roundtrip: true },
+        diagnostics: [], features: [move feature], planes: [],
+        metadata: [kit.doc.f("freecad_component_target", kit.doc.text(target)), kit.doc.f("freecad_identity", kit.doc.text(identity))],
+        source: kit.doc.source_node("", "", "freecad.fcstd", identity, own), sha256: move own, brep: kit.doc.none(),
+        configurations: [configuration_node("freecad:component-document:$digest:configuration", "Default", true, "", [], [])],
+    }
+}
+
+/// Everything that makes up the assembly record, and what it adds to the document's capabilities.
+struct Assembly { node: kit.doc.Node, caps: kit.doc.Caps, repeated: Vec<str> }
+
+struct Joints { group: Option<u64>, names: Vec<str>, found: Vec<u64> }
+
+fn read_joints(n: Native) -> Joints {
+    let joints = Joints { group: joint_group(n), names: [], found: [] }
+    if joints.group is .Some(g) { joints.names = link_list(n, n.objs[g], "Group") }
+    if joints.names.len() == 0 { for o in n.objs { if is_joint(n, o) { joints.names.push(o.name.clone()) } } }
+    for name in joints.names { if n.by_name.get_view_str(name) is .Some(k) { joints.found.push(k.to_owned()) } }
+    move joints
+}
+
+/// The joint that fixes `name` in place. A later joint replaces an earlier one.
+fn grounding(n: Native, joints: Joints, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in joints.found { if is_grounded(n, n.objs[k]) && link(n, n.objs[k], "ObjectToGround").eq(name) { found = .Some(k) } }
+    found
+}
+
+fn instance_node(n: Native, o: Obj, definition: str, owner: str, order: u64, joints: Joints) -> kit.doc.Node fails { kit.doc.Stop } {
+    let ground = grounding(n, joints, o.name)
+    let held: Vec<kit.doc.Node> = []
+    for x in placement(n, o, "LinkPlacement")? { held.push(kit.doc.real(x)) }
+    kit.doc.record("ComponentInstance", [
+        kit.doc.f("id", kit.doc.text("freecad:instance:${o.name}")), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("definition_id", kit.doc.text(definition)),
+        kit.doc.f("owner_definition_id", kit.doc.text(owner)), kit.doc.f("transform", matrix_node(placement(n, o, "Placement")?)), kit.doc.f("order", kit.doc.int(order)),
+        kit.doc.f("reference_number", kit.doc.text("${order + 1}")), kit.doc.f("configuration_name", kit.doc.text("")), kit.doc.f("configuration_id", kit.doc.text("")),
+        kit.doc.f("suppressed", kit.doc.yes(false)), kit.doc.f("hidden", kit.doc.yes(!flag(n, o, "Visibility", true))), kit.doc.f("fixed", kit.doc.yes(ground.is_some())),
+        kit.doc.f("flexible", kit.doc.yes(false)), kit.doc.f("exclude_from_bom", kit.doc.yes(false)), kit.doc.f("provenance", provenance(o.name)),
+        kit.doc.f("attributes", kit.doc.Node.Dict([
+            kit.doc.f("freecad", snapshot(n, o)), kit.doc.f("grounded_joint", if ground is .Some(g) { snapshot(n, n.objs[g]) } else { kit.doc.dict([]) }),
+            kit.doc.f("link_placement", kit.doc.Node.List(move held)), kit.doc.f("linked_object", linked_node(linked_object(n, o))),
+        ])),
+    ])
+}
+
+/// The label of the chosen value of an enumeration property.
+fn choice_name(n: Native, o: Obj, name: str) -> str fails { kit.doc.Stop } {
+    let .Some(k) = part(n, o, name, "Integer") else { return "" }
+    let index = integer(n, k, "value", -1)?
+    let choices = if o.prop(name) is .Some(p) { n.xml.under(p, "CustomEnumList", "Enum") } else { [] }
+    if index >= 0 && index < choices.len().to_i64() { return n.xml.get(choices[index.to_u64()], "value").to_owned() }
+    "$index"
+}
+
+fn is_mate_kind(name: str) -> bool {
+    match name {
+        "coincident" | "concentric" | "parallel" | "perpendicular" | "tangent" | "distance" | "angle" | "lock" | "gear" | "rack_pinion" | "screw" | "coordinate" | "slider"
+        | "universal_joint" | "cam" | "slot" | "ball" | "width" | "symmetric" | "linear_coupler" | "belt" | "path" | "magnetic" | "hinge" | "profile_center" | "native" => true,
+        _ => false,
+    }
+}
+
+fn mate_kind(n: Native, o: Obj) -> str fails { kit.doc.Stop } {
+    let own = string(n, o, "MateType")
+    if own.len() > 0 { return move own }
+    match choice_name(n, o, "JointType")? {
+        "Fixed" => "lock",
+        "Revolute" => "hinge",
+        "Cylindrical" => "concentric",
+        "Slider" => "slider",
+        "Ball" => "ball",
+        "Distance" => "distance",
+        "Parallel" => "parallel",
+        "Perpendicular" => "perpendicular",
+        "Angle" => "angle",
+        "RackPinion" => "rack_pinion",
+        "Screw" => "screw",
+        "Gears" => "gear",
+        "Belt" => "belt",
+        _ => "native",
+    }
+}
+
+fn entity_kind(part: str) -> str {
+    let d: [u8] = part
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == '.' { from = i + 1 } }
+    let kinds: [(str, str); 5] = [("Face", "face"), ("Edge", "edge"), ("Vertex", "vertex"), ("Axis", "axis"), ("Plane", "plane")]
+    for k in kinds { if part[from..].starts_with(k.0) { return k.1.clone() } }
+    "native"
+}
+
+struct Mates { entities: Vec<kit.doc.Node>, entity_ids: Vec<str>, nodes: Vec<kit.doc.Node>, ids: Vec<str> }
+
+struct MateLinks { ids: Vec<str>, references: Vec<kit.doc.Node> }
+
+fn mate_entities(n: Native, o: Obj, owner: str, instances: Set<str>, mut mates: Mates) -> MateLinks fails { kit.doc.Stop } {
+    let links = MateLinks { ids: [], references: [] }
+    for which in 1..=2 {
+        let prop = "Reference$which"
+        let target = read_xlink(n, o, prop)
+        links.references.push(linked_node(target))
+        let place = part(n, o, "Placement$which", "PropertyPlacement")
+        for i in 0..target.parts.len() {
+            let whole = target.parts[i].clone()
+            let dot = whole.find(".") ?? whole.len()
+            let component = if dot < whole.len() { whole[..dot].clone() } else { "" }
+            let rest = if dot < whole.len() { whole[dot + 1..].clone() } else { whole.clone() }
+            let id = "freecad:mate-entity:${o.name}:$which:$i"
+            let path = kit.doc.empty()
+            if instances.contains(component) { path = kit.doc.tuple([kit.doc.text("freecad:instance:$component")]) }
+            mates.entities.push(kit.doc.record("MateEntity", [
+                kit.doc.f("id", kit.doc.text(id)), kit.doc.f("owner_definition_id", kit.doc.text(owner)), kit.doc.f("instance_path", move path),
+                kit.doc.f("kind", kit.doc.choice("MateEntityKind", entity_kind(rest))), kit.doc.f("source_entity_id", kit.doc.text(rest)), kit.doc.f("selection_id", kit.doc.text("")),
+                kit.doc.f("frame", if place.is_some() { matrix_node(placement_matrix(n, place)?) } else { kit.doc.none() }), kit.doc.f("radius", kit.doc.none()),
+                kit.doc.f("provenance", provenance("${o.name}.$prop")),
+                kit.doc.f("attributes", kit.doc.Node.Dict([
+                    kit.doc.f("freecad_reference", linked_node(target)), kit.doc.f("freecad_subelement", kit.doc.text(whole)), kit.doc.f("reference_property", kit.doc.text(prop)),
+                ])),
+            ]))
+            mates.entity_ids.push(id.clone())
+            links.ids.push(move id)
+        }
+    }
+    move links
+}
+
+struct MateValues { main: kit.doc.Node, params: Vec<str> }
+
+/// Adds the parameters of a joint's sizes and limits.
+fn mate_values(n: Native, o: Obj, kind: str, mate: str, mut b: Build) -> MateValues fails { kit.doc.Stop } {
+    let values = MateValues { main: kit.doc.none(), params: [] }
+    let main = match kind { "angle" => "Angle", "gear" | "distance" | "belt" | "screw" | "rack_pinion" => "Distance", _ => "" }
+    let props: Vec<(str, bool)> = []
+    if main.len() > 0 { props.push((main.clone(), kind.eq("angle"))) }
+    if kind.eq("belt") || kind.eq("gear") { props.push(("Distance2", false)) }
+    for limit in ["LengthMin", "LengthMax", "AngleMin", "AngleMax"] { if flag(n, o, "Enable$limit", false) { props.push((limit.clone(), limit.starts_with("Angle"))) } }
+    let formulas = expressions(n, o)
+    for item in props {
+        let .Some(node) = o.prop(item.0) else { continue }
+        let x = float(n, o, item.0, 0.0)?
+        let value = if item.1 { real_of(x, "angle", "deg") } else { length(x) }
+        if item.0.eq(main) { values.main = quantity(value) }
+        let source = formula(formulas, item.0)
+        if source.len() > 0 { b.used.push(Used { object: o.name.clone(), path: item.0.clone() }) }
+        let id = "freecad:parameter:${o.name}:${item.0}"
+        b.params.push(Param {
+            id: id.clone(), name: "${label(n, o)}.${item.0}", value: move value, source: move source, linked: [], owner: mate.clone(), path: item.0.clone(), origin: .Property(node),
+            attributes: [kit.doc.f("freecad_path", kit.doc.text(item.0)), kit.doc.f("freecad_property", elem(n.xml, node))],
+        })
+        values.params.push(move id)
+    }
+    if string(n, o, "MateValueJSON").len() > 0 { fail kit.cfv.unported("joints that carry a stored Kit mate value") }
+    move values
+}
+
+fn add_mate(n: Native, o: Obj, order: u64, owner: str, instances: Set<str>, mut mates: Mates, mut b: Build) fails { kit.doc.Stop } {
+    let id = "freecad:mate:${o.name}"
+    let kind = mate_kind(n, o)?
+    let links = mate_entities(n, o, owner, instances, mut mates)?
+    let values = mate_values(n, o, kind, id, mut b)?
+    if links.ids.len() == 0 { return }
+    mates.nodes.push(kit.doc.record("MateConstraint", [
+        kit.doc.f("id", kit.doc.text(id)), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("kind", if is_mate_kind(kind) { kit.doc.choice("MateKind", kind) } else { kit.doc.text(kind) }),
+        kit.doc.f("owner_definition_id", kit.doc.text(owner)), kit.doc.f("entity_ids", text_tuple(links.ids)), kit.doc.f("order", kit.doc.int(order)), kit.doc.f("value", move values.main),
+        kit.doc.f("parameter_ids", text_tuple(values.params)), kit.doc.f("alignment", kit.doc.text(stored(n, o, "Alignment") ?? "unknown")),
+        kit.doc.f("suppressed", kit.doc.yes(flag(n, o, "SourceSuppressed", flag(n, o, "Suppressed", false)))), kit.doc.f("driving", kit.doc.yes(flag(n, o, "Driving", true))),
+        kit.doc.f("provenance", provenance(o.name)),
+        kit.doc.f("attributes", kit.doc.Node.Dict([
+            kit.doc.f("freecad", snapshot(n, o)), kit.doc.f("joint_type", kit.doc.text(choice_name(n, o, "JointType")?)), kit.doc.f("references", kit.doc.Node.List(move links.references)),
+        ])),
+    ]))
+    mates.ids.push(move id)
+}
+
+fn mate_groups(n: Native, joints: Joints, mates: Mates, owner: str) -> kit.doc.Node {
+    let .Some(g) = joints.group else { return kit.doc.empty() }
+    if mates.ids.len() == 0 { return kit.doc.empty() }
+    let held: Vec<str> = []
+    for name in joints.names {
+        let id = "freecad:mate:$name"
+        if mates.ids.contains(id) { held.push(move id) }
+    }
+    let o: view Obj = n.objs[g]
+    kit.doc.tuple([kit.doc.record("MateGroup", [
+        kit.doc.f("id", kit.doc.text("freecad:mate-group:${o.name}")), kit.doc.f("name", kit.doc.text(label(n, o))), kit.doc.f("owner_definition_id", kit.doc.text(owner)),
+        kit.doc.f("mate_ids", text_tuple(held)), kit.doc.f("parent_group_id", kit.doc.text("")), kit.doc.f("order", kit.doc.int(0)), kit.doc.f("provenance", provenance(o.name)),
+        kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad", snapshot(n, o))])),
+    ])])
+}
+
+fn has_repeats(ids: Vec<str>) -> bool {
+    let seen: Set<str> = Set.new()
+    for id in ids { if !seen.insert(id.clone()) { return true } }
+    false
+}
+
+fn id_of(record: kit.doc.Node) -> str {
+    if record is .Dict(fields) {
+        for field in fields { if field.key.eq("id") && field.value is .Text(id) { return id.clone() } }
+    }
+    ""
+}
+
+/// An external reference that could not be followed.
+struct Missing { file: str, reason: str }
+
+fn missing_nodes(missing: Vec<Missing>) -> kit.doc.Node {
+    let nodes: Vec<kit.doc.Node> = []
+    for m in missing { nodes.push(kit.doc.Node.Dict([kit.doc.f("file", kit.doc.text(m.file)), kit.doc.f("reason", kit.doc.text(m.reason))])) }
+    kit.doc.Node.List(move nodes)
+}
+
+fn read_assembly(n: Native, root: u64, shapes: Vec<Shape>, links: Links, sha256: str, mut b: Build) -> Assembly fails { kit.doc.Stop } {
+    let top: view Obj = n.objs[root]
+    let owner = "freecad:definition:${top.name}"
+    let joints = read_joints(n)
+    let caps = kit.doc.Caps { assemblies: true }
+    let definitions: Vec<kit.doc.Node> = [definition_node(owner, label(n, top), true, "", kit.doc.empty(), "", "", top.name, [kit.doc.f("freecad", snapshot(n, top))])]
+    let documents: Vec<kit.doc.Node> = []
+    let known: Map<str, str> = Map.new()
+    let instances: Vec<kit.doc.Node> = []
+    let instance_ids: Vec<str> = []
+    let instance_names: Set<str> = Set.new()
+    for k in component_links(n, root) {
+        let o: view Obj = n.objs[k]
+        let linked = linked_object(n, o)
+        let target = if linked.name.len() > 0 { linked.name.clone() } else { o.name.clone() }
+        let file = linked.file.replace("\\", "/")
+        let place = posix_path(file)
+        let outer: Option<u64> = .None
+        for i in 0..links.read.len() { if links.read[i].file.eq(linked.file) { outer = .Some(i) } }
+        if outer is .Some(i) { place = links.read[i].identity.clone() }
+        let identity = "$place#$target"
+        let id = ""
+        if known.get_view_str(identity) is .Some(d) { id = d.to_owned() }
+        if id.len() == 0 {
+            let digest = kit.doc.sha256_hex(identity)[..20].clone()
+            id = "freecad:definition:$digest"
+            let name = target.clone()
+            if n.by_name.get_view_str(target) is .Some(t) { name = label(n, n.objs[t.to_owned()]) }
+            let doc = if outer is .Some(i) { links.read[i].doc.clone() } else { component_document(n, shapes, target, name, identity, digest, sha256) }
+            let is_group = is_assembly_link(n, o) || doc.caps.assemblies
+            let bodies: Vec<str> = []
+            for body in doc.bodies { bodies.push(id_of(body)) }
+            caps = caps.with(doc.caps)
+            caps.component_documents = true
+            if file.len() > 0 { caps.external_references = true }
+            let document = "freecad:component-document:$digest"
+            definitions.push(definition_node(id, name, is_group, document, text_tuple(bodies), file, doc.sha256, target, [
+                kit.doc.f("brep_payload_ids", payloads_of(shapes, if n.by_name.contains_str(target) { target.clone() } else { "" })), kit.doc.f("freecad", snapshot_of(n, target)),
+                kit.doc.f("linked_object", linked_node(linked)),
+            ]))
+            documents.push(kit.doc.record("ComponentDocument", [kit.doc.f("id", kit.doc.text(document)), kit.doc.f("document", kit.doc.Node.Doc(Box.new(move doc)))]))
+            known.insert(move identity, id.clone())
+        }
+        instances.push(instance_node(n, o, id, owner, instances.len(), joints)?)
+        instance_ids.push(o.name.clone())
+        let _ = instance_names.insert(o.name.clone())
+    }
+    let mates = Mates { entities: [], entity_ids: [], nodes: [], ids: [] }
+    for i in 0..joints.found.len() {
+        let o: view Obj = n.objs[joints.found[i]]
+        if !is_grounded(n, o) { add_mate(n, o, i, owner, instance_names, mut mates, mut b)? }
+    }
+    if mates.nodes.len() > 0 { caps.assembly_mates = true }
+    let repeated: Vec<str> = []
+    if has_repeats(instance_ids) { repeated.push("duplicate component instance id") }
+    if has_repeats(mates.entity_ids) { repeated.push("duplicate mate entity id") }
+    if has_repeats(mates.ids) { repeated.push("duplicate mate constraint id") }
+    let groups = mate_groups(n, joints, mates, owner)
+    let node = kit.doc.record("AssemblyData", [
+        kit.doc.f("root_definition_id", kit.doc.text(owner)), kit.doc.f("definitions", kit.doc.tuple(move definitions)), kit.doc.f("instances", kit.doc.tuple(move instances)),
+        kit.doc.f("documents", kit.doc.tuple(move documents)), kit.doc.f("mate_entities", kit.doc.tuple(move mates.entities)), kit.doc.f("mates", kit.doc.tuple(move mates.nodes)),
+        kit.doc.f("mate_groups", move groups),
+        kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad", snapshot(n, top)), kit.doc.f("unresolved_external_documents", missing_nodes(links.missing))])),
+    ])
+    Assembly { node: move node, caps, repeated: move repeated }
+}
