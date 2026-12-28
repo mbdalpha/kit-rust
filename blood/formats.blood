@@ -1,0 +1,102 @@
+namespace kit.formats
+
+pub struct Format {
+    id: str
+    name: str
+    extensions: Vec<str>
+    aliases: Vec<str>
+    write_extensions: Vec<str>
+    write_aliases: Vec<str>
+}
+
+pub fn registry() -> Vec<Format> {
+    [
+        Format { id: "catia.v5", name: "CATIA V5", extensions: [".catpart", ".catproduct"], aliases: [], write_extensions: [".catpart", ".catproduct"], write_aliases: [] },
+        Format { id: "freecad.fcstd", name: "FreeCAD FCStd", extensions: [".FCStd"], aliases: [], write_extensions: [".FCStd"], write_aliases: [] },
+        Format { id: "fusion.f3d", name: "Autodesk Fusion", extensions: [".f3d"], aliases: ["f3d"], write_extensions: [".f3d"], write_aliases: ["f3d"] },
+        Format { id: "interchange.json", name: "Kit interchange JSON", extensions: [".json"], aliases: [], write_extensions: [".json"], write_aliases: [] },
+        Format { id: "solidworks.sldprt", name: "SOLIDWORKS", extensions: [".sldprt", ".sldasm"], aliases: ["solidworks.sldasm"], write_extensions: [".sldprt"], write_aliases: [] },
+    ]
+}
+
+fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+pub fn Format.writer_differs(f: Format) -> bool {
+    !same(f.extensions, f.write_extensions) || !same(f.aliases, f.write_aliases)
+}
+
+pub fn Format.matches(f: Format, key: str) -> bool {
+    if f.id == key { return true }
+    for alias in f.aliases { if alias == key { return true } }
+    for alias in f.write_aliases { if alias == key { return true } }
+    false
+}
+
+fn push_row_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_str("[")
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(", ") }
+        kit.pytext.push_json(mut out, items[i])
+    }
+    out.push_str("]")
+}
+
+pub fn push_table(mut out: std.bytes.Bytes, formats: Vec<Format>) {
+    let differs = false
+    for f in formats { if f.writer_differs() { differs = true } }
+    out.push_str("format\tread\twrite\textensions\taliases")
+    if differs { out.push_str("\twrite_extensions\twrite_aliases") }
+    out.push_str("\n")
+    for f in formats {
+        kit.pytext.push_json(mut out, f.id)
+        out.push_str("\ttrue\ttrue\t")
+        push_row_list(mut out, f.extensions)
+        out.push_str("\t")
+        push_row_list(mut out, f.aliases)
+        if differs {
+            out.push_str("\t")
+            push_row_list(mut out, f.write_extensions)
+            out.push_str("\t")
+            push_row_list(mut out, f.write_aliases)
+        }
+        out.push_str("\n")
+    }
+    out.push_str("Registry metadata only; feature, version and conversion acceptance require evidence.\n")
+}
+
+fn push_field_list(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    out.push_str("    \"${key}\": [")
+    for i in 0..items.len() {
+        out.push_str(if i > 0 { ",\n      " } else { "\n      " })
+        kit.pytext.push_json(mut out, items[i])
+    }
+    out.push_str(if items.is_empty() { "]" } else { "\n    ]" })
+}
+
+pub fn push_report(mut out: std.bytes.Bytes, formats: Vec<Format>) {
+    out.push_str("[\n")
+    for i in 0..formats.len() {
+        if i > 0 { out.push_str(",\n") }
+        out.push_str("  {\n    \"format\": ")
+        kit.pytext.push_json(mut out, formats[i].id)
+        out.push_str(",\n    \"name\": ")
+        kit.pytext.push_json(mut out, formats[i].name)
+        out.push_str(",\n")
+        push_field_list(mut out, "extensions", formats[i].extensions)
+        out.push_str(",\n")
+        push_field_list(mut out, "aliases", formats[i].aliases)
+        out.push_str(",\n    \"read\": true,\n    \"write\": true")
+        if formats[i].writer_differs() {
+            out.push_str(",\n")
+            push_field_list(mut out, "write_extensions", formats[i].write_extensions)
+            out.push_str(",\n")
+            push_field_list(mut out, "write_aliases", formats[i].write_aliases)
+        }
+        out.push_str("\n  }")
+    }
+    out.push_str("\n]\n")
+}

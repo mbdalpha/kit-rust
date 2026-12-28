@@ -1,0 +1,148 @@
+namespace kit
+
+const EXIT_NOT_PORTED: u8 = 70
+
+struct Reply {
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    code: u8
+}
+
+fn usage() -> str {
+    "usage: kit [-h] [--version]\n           {formats,convert,decode,compare,prepare-fusion,publish-fusion,research,run} ...\n"
+}
+
+fn printed(text: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str(text)
+    Reply { out, err: std.bytes.Bytes.new(), code: 0 }
+}
+
+fn refused(text: str, code: u8) -> Reply {
+    let err = std.bytes.Bytes.new()
+    err.push_str(text)
+    Reply { out: std.bytes.Bytes.new(), err, code }
+}
+
+fn value_error(message: str) -> Reply {
+    let err = std.bytes.Bytes.new()
+    err.push_str("{\"error\": \"ValueError\", \"message\": ")
+    kit.pytext.push_json(mut err, message)
+    err.push_str("}\n")
+    Reply { out: std.bytes.Bytes.new(), err, code: 1 }
+}
+
+fn unrecognized(extras: Vec<str>) -> Reply {
+    let joined = std.text.join(extras, " ")
+    refused("${usage()}kit: error: unrecognized arguments: ${joined}\n", 2)
+}
+
+fn is_acceptable(text: str) -> bool {
+    let count: u64 = 0
+    for c in text.chars() {
+        if !kit.unicode.is_printable(c) { return false }
+        count += 1
+    }
+    count <= 4096
+}
+
+fn is_command(text: str) -> bool {
+    match text {
+        "formats" | "convert" | "decode" | "compare" | "prepare-fusion" | "publish-fusion" | "research" | "run" => true,
+        _ => false,
+    }
+}
+
+fn is_negative_number(text: str) -> bool {
+    if text.len() < 2 || text.byte(0) != 45 { return false }
+    let at: u64 = if text.byte(1) == 46 { 2 } else { 1 }
+    at < text.len() && text.byte(at) >= 48 && text.byte(at) <= 57
+}
+
+fn is_option(text: str) -> bool {
+    text.len() > 1 && text.byte(0) == 45 && !is_negative_number(text) && (!text.contains(" ") || text.starts_with("--json="))
+}
+
+fn run_formats(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply {
+    let name: Option<str> = .None
+    let json = false
+    let literal = false
+    for i in from..args.len() {
+        let arg: view str = args[i]
+        if !literal && arg == "--" { literal = true }
+        else if !literal && is_option(arg) {
+            if arg == "-h" || arg == "--help" { return printed(kit.help.formats()) }
+            if arg == "--json" { json = true }
+            else if arg.starts_with("--json=") {
+                let given = kit.pytext.repr_printable(arg[7..arg.len()])
+                return refused("usage: kit formats [-h] [--json] [FORMAT]\nkit formats: error: argument --json: ignored explicit argument ${given}\n", 2)
+            }
+            else { extras.push(arg.to_owned()) }
+        }
+        else if name.is_none() { name = .Some(arg.to_owned()) }
+        else { extras.push(arg.to_owned()) }
+    }
+    if !extras.is_empty() { return unrecognized(extras) }
+    let chosen: Vec<kit.formats.Format> = []
+    if name is .Some(wanted) {
+        let key = kit.pytext.fold_ascii_key(wanted)
+        for f in move kit.formats.registry() { if f.matches(key) { chosen.push(move f) } }
+        if chosen.is_empty() {
+            let shown = kit.pytext.repr_printable(wanted)
+            return value_error("Unknown registered format ${shown}; run kit formats to list identifiers and aliases")
+        }
+    } else { chosen = kit.formats.registry() }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    if json { kit.formats.push_report(mut out, chosen) } else { kit.formats.push_table(mut out, chosen) }
+    Reply { out, err: std.bytes.Bytes.new(), code: 0 }
+}
+
+fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    for raw in std.os.args_bytes() {
+        args.push(raw.to_str() catch { _ => return .None })
+    }
+    .Some(args)
+}
+
+fn unacceptable() -> Reply {
+    value_error("Arguments must contain at most 4096 characters and no control characters")
+}
+
+fn reply(args: Vec<str>) -> Reply {
+    for arg in args {
+        if !is_acceptable(arg) { return unacceptable() }
+    }
+    let extras: Vec<str> = []
+    let literal = false
+    for i in 0..args.len() {
+        let arg: view str = args[i]
+        if !literal && arg == "--" {
+            literal = true
+            continue
+        }
+        if !literal && (arg == "-h" || arg == "--help") { return printed(kit.help.root()) }
+        if !literal && arg == "--version" { return printed("0.1.0\n") }
+        if !literal && is_option(arg) { extras.push(arg.to_owned()) }
+        else if arg == "formats" { return run_formats(args, i + 1, move extras) }
+        else if is_command(arg) {
+            return refused("kit: ${arg} is not ported to Blood yet\n", EXIT_NOT_PORTED)
+        }
+        else {
+            let given = kit.pytext.repr_printable(arg)
+            return refused("${usage()}kit: error: argument Command: invalid choice: ${given} (choose from 'formats', 'convert', 'decode', 'compare', 'prepare-fusion', 'publish-fusion', 'research', 'run')\n", 2)
+        }
+    }
+    refused("${usage()}kit: error: the following arguments are required: Command\n", 2)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let r = if read_args() is .Some(args) { reply(args) } else { unacceptable() }
+        if !r.err.is_empty() { try { std.sys.Stdio.write_err_bytes(r.err)? } catch { _ => return 1 } }
+        if !r.out.is_empty() {
+            try { std.sys.Stdio.write_out(r.out)? } catch { _ => return 1 }
+        }
+        r.code
+    }
+}

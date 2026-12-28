@@ -1,0 +1,65 @@
+name: Blood
+
+on:
+  push:
+    branches: [blood-port]
+    paths: [blood/**, src/**, Cli/**, tools/BloodParity/**, .github/workflows/Blood.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.25
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+
+jobs:
+  Parity:
+    name: Blood parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            blood
+            src
+            Cli
+            tools/BloodParity
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Cache Blood
+        id: blood
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/blood-toolchain
+          key: blood-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood
+        if: steps.blood.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          echo "${BLOOD_SHA256}  $RUNNER_TEMP/blood.tar.gz" | sha256sum --check
+          mkdir -p ~/blood-toolchain
+          tar xzf "$RUNNER_TEMP/blood.tar.gz" -C ~/blood-toolchain
+
+      - name: Check, test and build
+        working-directory: blood
+        run: |
+          PATH="$(dirname "$(find ~/blood-toolchain -name blood -type f -perm -u+x | head -1)"):$PATH"
+          blood check
+          blood test
+          blood build -o "$RUNNER_TEMP/kit-blood"
+
+      - name: Compare with Python Kit
+        run: |
+          uv venv --python 3.14 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" .
+          "$RUNNER_TEMP/venv/bin/python" tools/BloodParity/CompareCli.py "$RUNNER_TEMP/venv/bin/kit" "$RUNNER_TEMP/kit-blood"

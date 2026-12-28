@@ -1,0 +1,62 @@
+namespace kit.pytext
+
+fn push_hex4(mut out: std.bytes.Bytes, value: u32) {
+    let digits = "0123456789abcdef"
+    out.push_str("\\u")
+    for i in 0..4u64 {
+        let shift = (3 - i) * 4
+        out.push_byte(digits.byte(((value.to_u64() >> shift) & 15)))
+    }
+}
+
+/// Matches Python json.dumps(text, ensure_ascii=True).
+pub fn push_json(mut out: std.bytes.Bytes, text: str) {
+    out.push_byte(34)
+    for c in text.chars() {
+        if c == 34 { out.push_str("\\\"") }
+        else if c == 92 { out.push_str("\\\\") }
+        else if c == 10 { out.push_str("\\n") }
+        else if c == 13 { out.push_str("\\r") }
+        else if c == 9 { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else if c >= 32 && c < 127 { out.push_byte(c.to_u8()) }
+        else if c < 65536 { push_hex4(mut out, c) }
+        else {
+            let rest = c - 65536
+            push_hex4(mut out, 55296 + (rest >> 10))
+            push_hex4(mut out, 56320 + (rest & 1023))
+        }
+    }
+    out.push_byte(34)
+}
+
+/// Matches Python repr() for text that is already known to be printable.
+pub fn repr_printable(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let body = text.replace("\\", "\\\\")
+    if quote == "'" { body = body.replace("'", "\\'") }
+    "${quote}${body}${quote}"
+}
+
+/// Python casefold, for comparison with ASCII keys only.
+pub fn fold_ascii_key(text: str) -> str {
+    let lower = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        lower.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    let folded = lower.to_str() ?? ""
+    folded.replace("\u{17f}", "s").replace("\u{212a}", "k").replace("\u{fb05}", "st").replace("\u{fb06}", "st")
+}
+
+test "json escapes match Python" {
+    let out = std.bytes.Bytes.new()
+    push_json(mut out, "a\"\\\n\u{e9}\u{1f600}\u{7f}")
+    assert out.to_str()? == "\"a\\\"\\\\\\n\\u00e9\\ud83d\\ude00\\u007f\""
+}
+
+test "repr picks the quote Python picks" {
+    assert repr_printable("a") == "'a'"
+    assert repr_printable("a'b") == "\"a'b\""
+    assert repr_printable("a'\"b") == "'a\\'\"b'"
+}
