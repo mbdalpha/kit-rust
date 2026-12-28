@@ -13,6 +13,8 @@ pub enum Node {
     Text { value: str },
     Enum { name: str, value: str },
     Blob { value: Vec<u8> },
+    /// A range of the file that the enclosing document was read from.
+    Slice { at: u64, len: u64 },
     Tuple { value: Vec<Node> },
     Dict { value: Vec<Field> },
     Doc { value: Box<Doc> },
@@ -20,6 +22,7 @@ pub enum Node {
 
 /// One CadDocument. The digest form blanks the source, drops payload data and wrapper metadata.
 pub struct Doc {
+    data: Vec<u8>
     assembly: Node
     bodies: Vec<Node>
     payloads: Vec<Node>
@@ -90,6 +93,22 @@ pub fn is_wrapper_key(key: str) -> bool {
     }
 }
 
+const CHUNK: u64 = 196608
+
+/// Where finished text goes, one chunk at a time.
+service Sink {
+    fn put(chunk: [u8]) fails { std.sys.IoError };
+}
+
+layer Printed: Sink needs { std.sys.Stdio } {
+    fn put(chunk: [u8]) fails { std.sys.IoError } { std.sys.Stdio.write_out(chunk)? }
+}
+
+/// For the digest form, which stays small and is hashed whole.
+layer Kept: Sink {
+    fn put(_chunk: [u8]) fails { std.sys.IoError } {}
+}
+
 struct Pen { out: std.bytes.Bytes, digest: bool }
 
 fn Pen.line(mut p: Pen, depth: u64) {
@@ -132,7 +151,7 @@ fn Pen.string(mut p: Pen, s: str) {
     if p.digest { kit.pytext.push_json_unicode(mut p.out, s) } else { kit.pytext.push_json(mut p.out, s) }
 }
 
-fn Pen.list(mut p: Pen, items: [Node], depth: u64) {
+fn Pen.list(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
     if items.len() == 0 {
         p.out.push_str("[]")
         return
@@ -140,32 +159,54 @@ fn Pen.list(mut p: Pen, items: [Node], depth: u64) {
     p.open(91, depth)
     for i in 0..items.len() {
         if i > 0 { p.next(depth) }
-        p.node(items[i], depth + 1)
+        p.node(items[i], data, depth + 1)?
     }
     p.close(93, depth)
 }
 
-fn Pen.tuple(mut p: Pen, items: [Node], depth: u64) {
+fn Pen.tuple(mut p: Pen, items: [Node], data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
     p.open(123, depth)
     p.key("$$tuple")
-    p.list(items, depth + 1)
+    p.list(items, data, depth + 1)?
     p.close(125, depth)
 }
 
-fn Pen.dict(mut p: Pen, fields: [Field], depth: u64, skip_wrappers: bool) {
+fn Pen.dict(mut p: Pen, fields: [Field], data: [u8], depth: u64, skip_wrappers: bool) needs { Sink } fails { std.sys.IoError } {
     let written: u64 = 0
     for field in fields {
         if skip_wrappers && is_wrapper_key(field.key) { continue }
         if written == 0 { p.open(123, depth) } else { p.next(depth) }
         p.string(field.key)
         p.out.push_str(": ")
-        p.node(field.value, depth + 1)
+        p.node(field.value, data, depth + 1)?
         written += 1
     }
     if written == 0 { p.out.push_str("{}") } else { p.close(125, depth) }
 }
 
-fn Pen.node(mut p: Pen, node: Node, depth: u64) {
+fn Pen.blob(mut p: Pen, bytes: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
+    if p.digest {
+        p.out.push_str("null")
+        return
+    }
+    p.open(123, depth)
+    p.key("$$bytes")
+    p.out.push_byte(34)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 147456, bytes.len())
+        push_base64(mut p.out, bytes[at..end])
+        at = end
+        if p.out.len() >= CHUNK {
+            Sink.put(p.out)?
+            p.out.clear()
+        }
+    }
+    p.out.push_byte(34)
+    p.close(125, depth)
+}
+
+fn Pen.node(mut p: Pen, node: Node, data: [u8], depth: u64) needs { Sink } fails { std.sys.IoError } {
     match node {
         .Null => p.out.push_str("null"),
         .Bool(b) => p.out.push_str(if b { "true" } else { "false" }),
@@ -181,19 +222,12 @@ fn Pen.node(mut p: Pen, node: Node, depth: u64) {
             p.string(value)
             p.close(125, depth)
         }
-        .Blob(data) => {
-            if p.digest { p.out.push_str("null") } else {
-                p.open(123, depth)
-                p.key("$$bytes")
-                p.out.push_byte(34)
-                push_base64(mut p.out, data)
-                p.out.push_byte(34)
-                p.close(125, depth)
-            }
-        }
-        .Tuple(items) => p.tuple(items, depth),
-        .Dict(fields) => p.dict(fields, depth, false),
-        .Doc(doc) => p.doc(doc.view_of()[0], depth),
+        .Blob(bytes) => p.blob(bytes, depth)?,
+        // The digest form runs before the document owns its file, so it must not touch `data`.
+        .Slice { at, len } => { if p.digest { p.out.push_str("null") } else { p.blob(data[at..at + len], depth)? } }
+        .Tuple(items) => p.tuple(items, data, depth)?,
+        .Dict(fields) => p.dict(fields, data, depth, false)?,
+        .Doc(doc) => p.doc(doc.view_of()[0], depth)?,
     }
 }
 
@@ -257,52 +291,52 @@ fn Pen.member(mut p: Pen, key: str, depth: u64) {
     p.key(key)
 }
 
-fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) {
+fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) needs { Sink } fails { std.sys.IoError } {
     let inner = depth + 1
     let nothing: Vec<Node> = []
     p.open(123, depth)
     p.key("$$type")
     p.string("CadDocument")
     p.member("assembly", depth)
-    p.node(doc.assembly, inner)
+    p.node(doc.assembly, doc.data, inner)?
     p.member("bodies", depth)
-    p.tuple(doc.bodies, inner)
+    p.tuple(doc.bodies, doc.data, inner)?
     p.member("brep", depth)
     p.out.push_str("null")
     p.member("brep_payloads", depth)
     // The first payload is always the native document, which the digest leaves out.
-    p.tuple(if p.digest { doc.payloads[1..] } else { doc.payloads[0..] }, inner)
+    p.tuple(if p.digest { doc.payloads[1..] } else { doc.payloads[0..] }, doc.data, inner)?
     p.member("capabilities", depth)
     p.open(123, inner)
     p.key("$$frozenset")
-    p.list(capability_names(doc.caps), inner + 1)
+    p.list(capability_names(doc.caps), doc.data, inner + 1)?
     p.close(125, inner)
     p.member("configurations", depth)
-    p.tuple([default_configuration()], inner)
+    p.tuple([default_configuration()], doc.data, inner)?
     p.member("diagnostics", depth)
-    p.tuple(doc.diagnostics, inner)
+    p.tuple(doc.diagnostics, doc.data, inner)?
     p.member("feature_timeline", depth)
-    p.tuple(doc.features, inner)
+    p.tuple(doc.features, doc.data, inner)?
     p.member("materials", depth)
-    p.tuple(nothing, inner)
+    p.tuple(nothing, doc.data, inner)?
     p.member("meshes", depth)
-    p.tuple(nothing, inner)
+    p.tuple(nothing, doc.data, inner)?
     p.member("metadata", depth)
-    p.dict(doc.metadata, inner, p.digest)
+    p.dict(doc.metadata, doc.data, inner, p.digest)?
     p.member("parameters", depth)
-    p.tuple(nothing, inner)
+    p.tuple(nothing, doc.data, inner)?
     p.member("schema_version", depth)
     p.string("1.0")
     p.member("selections", depth)
-    p.tuple(nothing, inner)
+    p.tuple(nothing, doc.data, inner)?
     p.member("sketches", depth)
-    p.tuple(nothing, inner)
+    p.tuple(nothing, doc.data, inner)?
     p.member("source", depth)
-    if p.digest { p.node(blank_source(), inner) } else { p.node(doc.source, inner) }
+    if p.digest { p.node(blank_source(), doc.data, inner)? } else { p.node(doc.source, doc.data, inner)? }
     p.member("support_planes", depth)
-    p.tuple(doc.planes, inner)
+    p.tuple(doc.planes, doc.data, inner)?
     p.member("units", depth)
-    p.node(choice("UnitSystem", "mm"), inner)
+    p.node(choice("UnitSystem", "mm"), doc.data, inner)?
     p.close(125, depth)
 }
 
@@ -314,17 +348,17 @@ pub fn sha256_hex(data: [u8]) -> str {
 /// SHA-256 of the compact document without its source, payload bytes and wrapper metadata.
 pub fn doc_digest(doc: Doc) -> str {
     let p = Pen { out: std.bytes.Bytes.with_capacity(32768), digest: true }
-    p.doc(doc, 0)
+    provide { Kept } { try { p.doc(doc, 0)? } catch { _ => {} } }
     sha256_hex(p.out)
 }
 
-pub fn decode_report(doc: Doc, partial: bool, size_hint: u64) -> std.bytes.Bytes {
-    let p = Pen { out: std.bytes.Bytes.with_capacity(size_hint), digest: false }
+/// Prints the report of `kit decode` to standard output.
+pub fn print_decoded(doc: Doc, partial: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let p = Pen { out: std.bytes.Bytes.with_capacity(CHUNK * 2 + 65536), digest: false }
     p.out.push_str("{\n  \"kind\": \"kit.decode\",\n  \"layer\": \"neutral\",\n  \"partial\": ")
     p.out.push_str(if partial { "true" } else { "false" })
     p.out.push_str(",\n  \"document\": ")
-    p.doc(doc, 1)
+    provide { Printed } { p.doc(doc, 1)? }
     p.out.push_str("\n}\n")
-    let Pen { out, .. } = move p
-    move out
+    std.sys.Stdio.write_out(p.out)?
 }

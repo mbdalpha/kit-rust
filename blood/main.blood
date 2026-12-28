@@ -6,7 +6,10 @@ struct Reply {
     out: std.bytes.Bytes
     err: std.bytes.Bytes
     code: u8
+    decoded: Option<Decoded> = .None
 }
+
+struct Decoded { doc: kit.doc.Doc, partial: bool }
 
 fn usage() -> str {
     "usage: kit [-h] [--version]\n           {formats,convert,decode,compare,prepare-fusion,publish-fusion,research,run} ...\n"
@@ -118,7 +121,7 @@ fn is_contested(path: str, d: [u8]) -> bool {
         || kit.product.lower(path).ends_with(".json")
 }
 
-fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { std.sys.Fs } {
+fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     if given.starts_with("~") { return not_ported("decoding a path that starts with ~") }
     let missing = "Source must be an existing regular file"
     let trimmed = given.clone()
@@ -139,13 +142,12 @@ fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { 
         if !kit.cfv.has_magic(data) { return not_ported("decoding formats other than CATIA V5") }
         if is_contested(trimmed, data) { return not_ported("decoding a file that several readers may claim") }
     }
-    let size = data.len()
     try {
         let archive = kit.doc.catia_probe(move data)?
         let reader = kit.doc.CatiaReader.new()
         try {
-            let doc = reader.document(path, archive, [])?
-            return Reply { out: kit.doc.decode_report(doc, partial, size * 3 + 262144), err: std.bytes.Bytes.new(), code: 0 }
+            let doc = reader.document(path, move archive, [])?
+            return Reply { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 0, decoded: .Some(Decoded { doc: move doc, partial }) }
         } catch { stop => return stopped(move stop) }
     } catch {
         kit.doc.Stop.Refused { message } => {
@@ -167,7 +169,7 @@ fn is_unported_option(arg: str) -> bool {
     arg.starts_with("-o") || (arg.starts_with("-h") && arg.len() > 2)
 }
 
-fn run_decode(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply needs { std.sys.Fs } {
+fn run_decode(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     let source: Option<str> = .None
     let format: Option<str> = .None
     let partial = false
@@ -216,7 +218,7 @@ fn unacceptable() -> Reply {
     value_error("Arguments must contain at most 4096 characters and no control characters")
 }
 
-fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs } {
+fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
     for arg in args {
         if !is_acceptable(arg) { return unacceptable() }
     }
@@ -243,11 +245,14 @@ fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let r = if read_args() is .Some(args) { reply(args) } else { unacceptable() }
         if !r.err.is_empty() { try { std.sys.Stdio.write_err_bytes(r.err)? } catch { _ => return 1 } }
         if !r.out.is_empty() {
             try { std.sys.Stdio.write_out(r.out)? } catch { _ => return 1 }
+        }
+        if r.decoded is .Some(d) {
+            try { kit.doc.print_decoded(d.doc, d.partial)? } catch { _ => return 1 }
         }
         r.code
     }

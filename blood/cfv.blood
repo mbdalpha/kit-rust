@@ -168,7 +168,7 @@ fn join_streams(d: [u8], mut folder: Folder) {
         let joined: Vec<u8> = []
         for e in folder.streams[i].extents {
             let start = folder.base + e.physical
-            for b in d[start..start + e.length] { joined.push(b) }
+            joined.push_bytes(d[start..start + e.length])
         }
         folder.streams[i].joined = .Some(move joined)
     }

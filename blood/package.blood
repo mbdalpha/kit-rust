@@ -2,5 +2,5 @@ Package {
     name: "kit"
     version: "0.1.0"
     entry: "kit.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
 }

@@ -3,14 +3,16 @@ namespace kit.doc
 const MAX_FILES: u64 = 4096
 const MAX_BYTES: u64 = 4294967296
 const MAX_DEPTH: u64 = 8
+/// Below this size, starting threads costs more than it saves.
+const PARALLEL_BYTES: u64 = 524288
 
 /// A decoded stream that a container declaration names.
 struct Part {
     decl: u64
     stream: u64
     kind: Kind
-    sha256: str
     graph: Option<kit.cfv.Graph>
+    sha256: str
 }
 
 @derive(Copy, Eq)
@@ -18,7 +20,8 @@ enum Kind { Features, Product, Cgm, Topology, BrepMode, Scene, Other }
 
 struct Rejected { path: str, reason: str, detail: str }
 
-struct Found { name: str, path: str, is_product: bool }
+/// `archive` is set for files the assembly that started the search uses.
+struct Found { name: str, path: str, is_product: bool, archive: Option<kit.cfv.Archive> }
 
 /// Everything one component search saw. Assemblies in the same folder share it.
 struct Search {
@@ -34,10 +37,18 @@ pub struct CatiaReader { searches: Vec<Search> }
 
 pub fn CatiaReader.new() -> CatiaReader { CatiaReader { searches: [] } }
 
-struct Candidate { path: str, is_product: bool, sha256: str, data: Vec<u8> }
+struct Candidate { path: str, is_product: bool, builds: bool, archive: kit.cfv.Archive }
+
+/// What the parallel step makes of one candidate.
+struct Ready { sha256: str, built: Option<Built> }
+
+enum Built { Base { base: Base }, Failed { stop: Stop } }
+
+/// A document that still lacks its assembly, if it is a product, and its digest.
+struct Base { doc: Doc, product: bool }
 
 /// The files that declare one component name, in Python's order.
-struct Match { name: str, candidates: Vec<Candidate>, doc_id: str, bodies: u64 }
+struct Match { name: str, from: u64, count: u64, doc_id: str, bodies: u64 }
 
 fn span(stream: str, offset: u64, length: u64, kind: str) -> Node {
     record("ProvenanceSpan", [f("length", int(length)), f("offset", int(offset)), f("record_kind", text(kind)), f("stream", text(stream))])
@@ -120,10 +131,25 @@ fn read_parts(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>) -> Vec<Part> fails {
                 if part != product { kind = .Some(if part { Kind.Features } else { Kind.Product }) }
             }
             if kind.is_none() { graph = .None }
-            parts.push(Part { decl: i, stream, kind: kind ?? payload_kind(d), sha256: sha256_hex(d), graph: move graph })
+            parts.push(Part { decl: i, stream, kind: kind ?? payload_kind(d), graph: move graph, sha256: "" })
         }
     }
     move parts
+}
+
+fn hash_one(a: kit.cfv.Archive, i: u64) -> [u8; 32] {
+    if i < a.outer.streams.len() { std.crypto.sha256(a.bytes(a.outer.streams[i])) } else { std.crypto.sha256(a.data) }
+}
+
+/// Hashes the file and every declared stream, on several threads when there is enough to hash.
+fn hash_all(a: kit.cfv.Archive, mut parts: Vec<Part>) -> [u8; 32] needs { std.tasks.Tasks } {
+    let streams: Vec<u64> = [a.outer.streams.len()]
+    for p in parts { streams.push(p.stream) }
+    let digests: Vec<[u8; 32]> = []
+    if a.data.len() >= PARALLEL_BYTES { digests = std.tasks.par_map_dynamic(streams, 1, { (i: u64) -> [u8; 32] => hash_one(a, i) }) }
+    else { for i in streams { digests.push(hash_one(a, i)) } }
+    for i in 0..parts.len() { parts[i].sha256 = std.enc.hex_str(digests[i + 1]) }
+    digests[0]
 }
 
 fn suffix(path: str) -> str {
@@ -221,12 +247,12 @@ fn is_product_document(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<
 }
 
 fn payload(
-    id: str, format: str, kind: str, schema: str, sha256: str, move data: Vec<u8>, stream: str,
+    id: str, format: str, kind: str, schema: str, sha256: str, move data: Node, stream: str,
     move source: Node, move attributes: Vec<Field>, role: str, extension: str,
 ) -> Node {
     record("BrepPayload", [
         f("attributes", dict(move attributes)),
-        f("data", Node.Blob(move data)),
+        f("data", move data),
         f("file_extension", text(extension)),
         f("format_id", text(format)),
         f("id", text(id)),
@@ -237,6 +263,11 @@ fn payload(
         f("sha256", text(sha256)),
         f("source_stream", text(stream)),
     ])
+}
+
+fn stream_data(a: kit.cfv.Archive, s: kit.cfv.Stream) -> Node {
+    if s.joined.is_some() { return Node.Blob(a.bytes(s).to_vec()) }
+    Node.Slice { at: s.extents[0].physical, len: s.length }
 }
 
 fn part_payload(a: kit.cfv.Archive, d: kit.cfv.Decl, p: Part, mut ids: Vec<str>) -> Node fails { Stop } {
@@ -255,7 +286,7 @@ fn part_payload(a: kit.cfv.Archive, d: kit.cfv.Decl, p: Part, mut ids: Vec<str>)
     ids.push(id.clone())
     let s = a.outer.streams[p.stream]
     payload(
-        id, named.1, named.2, d.class_name, p.sha256, a.bytes(s).to_vec(), s.name,
+        id, named.1, named.2, d.class_name, p.sha256, stream_data(a, s), s.name,
         provenance("${d.class_name}:${d.ordinal}", stream_spans(s, named.2)),
         [
             f("base_class", text(d.base_class)),
@@ -272,14 +303,14 @@ fn payloads(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<Part>, sha2
     let schema = if product { "CATProduct" } else { "CATPart" }
     let all: Vec<Node> = [
         payload(
-            "catia:native-document", "catia.v5.cfv2", "native_document", schema, sha256, a.data.clone(), "V5_CFV2",
+            "catia:native-document", "catia.v5.cfv2", "native_document", schema, sha256, Node.Slice { at: 0, len: size }, "V5_CFV2",
             provenance(schema, [span("V5_CFV2", 0, size, "native-document")]),
             [f("outer_directory_length", int(a.outer.length)), f("outer_directory_offset", int(a.outer.offset))],
             "document", if product { ".catproduct" } else { ".catpart" },
         ),
         payload(
             "catia:native-document-binding", "catia.v5.sha256", "native_document_binding", "sha256",
-            sha256_hex(digest), digest.to_vec(), "V5_CFV2",
+            sha256_hex(digest), Node.Blob(digest.to_vec()), "V5_CFV2",
             provenance(sha256, [span("V5_CFV2", 0, size, "native-document-binding")]),
             [], "verification", ".sha256",
         ),
@@ -570,22 +601,27 @@ fn search_roots(path: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
     s.rejected.push(Rejected { path: move other, reason: "unavailable_root", detail: "[Errno 2] No such file or directory: ${shown}" })
 }
 
-/// The product name a candidate declares, or None when Python would skip the file.
-fn declared_name(path: str) -> Option<str> needs { std.sys.Fs } fails { Stop } {
-    let data = std.sys.Fs.read(path) catch { _ => return .None }
+/// A candidate file: the product name it declares, nothing when Python would skip it, or a refusal.
+enum Read { Named { name: str, archive: Option<kit.cfv.Archive> }, Skipped, Stopped { stop: Stop } }
+
+fn read_named(path: str, wanted: Vec<str>) -> Read needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch { _ => return Read.Skipped }
     try {
         let archive = kit.cfv.parse(move data)?
-        .Some(kit.product.read(archive)?.root_name())
+        let name = kit.product.read(archive)?.root_name()
+        let kept: Option<kit.cfv.Archive> = if wanted.contains(name) { .Some(move archive) } else { .None }
+        Read.Named { name: move name, archive: move kept }
     } catch {
-        Stop.Refused { .. } => .None,
-        Stop.Unported { why } => fail Stop.Unported { why: move why },
+        Stop.Refused { .. } => Read.Skipped,
+        Stop.Unported { why } => Read.Stopped { stop: Stop.Unported { why: move why } },
     }
 }
 
-fn scan_root(root: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
+fn scan_root(root: str, wanted: Vec<str>, mut s: Search) needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let pending: Vec<(str, u64)> = [(root.clone(), 0)]
     let next: u64 = 0
-    while next < pending.len() {
+    let files: Vec<str> = []
+    while next < pending.len() && s.limit == "" {
         let folder = pending[next].0.clone()
         let depth = pending[next].1
         next += 1
@@ -606,7 +642,7 @@ fn scan_root(root: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
                 .Dir => {
                     if depth >= MAX_DEPTH {
                         s.limit = "depth"
-                        return
+                        break
                     }
                     pending.push((move path, depth + 1))
                 }
@@ -617,25 +653,35 @@ fn scan_root(root: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
                     let size = info.len
                     if s.files >= MAX_FILES {
                         s.limit = "files"
-                        return
+                        break
                     }
                     if size > MAX_BYTES - s.bytes {
                         s.limit = "total_bytes"
-                        return
+                        break
                     }
                     s.files += 1
                     s.bytes += size
-                    if declared_name(path)? is .Some(name) {
-                        s.found.push(Found { name: move name, path: move path, is_product: ending == ".catproduct" })
-                    }
+                    files.push(move path)
                 }
                 .Other => {}
             }
         }
     }
+    let read: Vec<Read> = []
+    if s.bytes >= PARALLEL_BYTES { read = std.tasks.par_map_dynamic(files, 1, { (path: str) -> Read => read_named(path, wanted) }) }
+    else { for path in files { read.push(read_named(path, wanted)) } }
+    for i in 0..files.len() {
+        match std.mem.replace(mut read[i], Read.Skipped) {
+            Read.Skipped => {}
+            Read.Stopped { stop } => fail move stop,
+            Read.Named { name, archive } => s.found.push(Found {
+                name: move name, path: files[i].clone(), is_product: suffix(files[i]) == ".catproduct", archive: move archive,
+            }),
+        }
+    }
 }
 
-fn CatiaReader.search(mut r: CatiaReader, path: str) -> u64 needs { std.sys.Fs } fails { Stop } {
+fn CatiaReader.search(mut r: CatiaReader, path: str, wanted: Vec<str>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let s = Search { roots: [], found: [], rejected: [], limit: "", files: 0, bytes: 0 }
     search_roots(path, mut s)?
     for i in 0..r.searches.len() {
@@ -643,7 +689,7 @@ fn CatiaReader.search(mut r: CatiaReader, path: str) -> u64 needs { std.sys.Fs }
     }
     for i in 0..s.roots.len() {
         let root = s.roots[i].clone()
-        scan_root(root, mut s)?
+        scan_root(root, wanted, mut s)?
         if s.limit != "" { break }
     }
     r.searches.push(move s)
@@ -681,30 +727,56 @@ fn definition_names(p: kit.product.Product) -> Vec<u64> {
     move first
 }
 
-fn match_name(s: Search, name: str) -> Match needs { std.sys.Fs } fails { Stop } {
-    let candidates: Vec<Candidate> = []
-    for c in s.found {
-        if c.name != name { continue }
-        let data = std.sys.Fs.read(c.path) catch { _ => fail kit.cfv.unported("a component that changed while it was read") }
-        let sha256 = sha256_hex(data)
-        candidates.push(Candidate { path: c.path.clone(), is_product: c.is_product, sha256: move sha256, data: move data })
+/// Collects the files that declare `name`, in Python's order, and appends them to `all`.
+fn match_name(mut s: Search, name: str, mut all: Vec<Candidate>) -> Match needs { std.sys.Fs } fails { Stop } {
+    let found: Vec<Candidate> = []
+    for i in 0..s.found.len() {
+        if s.found[i].name != name { continue }
+        let kept = std.mem.take(mut s.found[i].archive)
+        let path = s.found[i].path.clone()
+        let archive = if move kept is .Some(a) { move a } else {
+            let data = std.sys.Fs.read(path) catch { _ => fail kit.cfv.unported("a component that changed while it was read") }
+            kit.cfv.parse(move data)?
+        }
+        found.push(Candidate { path: move path, is_product: s.found[i].is_product, builds: false, archive: move archive })
     }
-    candidates.sort_by({ (a: Candidate, b: Candidate) -> std.Ordering =>
+    found.sort_by({ (a: Candidate, b: Candidate) -> std.Ordering =>
         let folded = kit.product.lower(a.path).cmp(kit.product.lower(b.path))
         if folded != .Equal { folded } else { a.path.cmp(b.path) }
     })
-    Match { name: name.clone(), candidates: move candidates, doc_id: "", bodies: 0 }
+    let m = Match { name: name.clone(), from: all.len(), count: found.len(), doc_id: "", bodies: 0 }
+    for x in move found { all.push(move x) }
+    m
 }
 
-fn candidate_nodes(m: Match) -> Node {
-    let all: Vec<Node> = []
-    for c in m.candidates {
-        all.push(dict([
-            f("document_type", text(if c.is_product { "CATProduct" } else { "CATPart" })),
-            f("path", text(c.path)), f("sha256", text(c.sha256)),
+/// The work on one candidate that needs nothing from the others.
+fn prepare(c: Candidate) -> Ready needs { std.tasks.Tasks } {
+    if !c.builds { return Ready { sha256: sha256_hex(c.archive.data), built: .None } }
+    try {
+        check_archive(c.archive)?
+        let base = base_document(c.path, c.archive)?
+        Ready { sha256: base.doc.sha256.clone(), built: .Some(Built.Base { base: move base }) }
+    } catch { stop => Ready { sha256: sha256_hex(c.archive.data), built: .Some(Built.Failed { stop: move stop }) } }
+}
+
+fn prepare_all(all: Vec<Candidate>) -> Vec<Ready> needs { std.tasks.Tasks } {
+    let size: u64 = 0
+    for c in all { size += c.archive.data.len() }
+    if size >= PARALLEL_BYTES { return std.tasks.par_map_dynamic(all, 1, { (c: Candidate) -> Ready => prepare(c) }) }
+    let ready: Vec<Ready> = []
+    for c in all { ready.push(prepare(c)) }
+    move ready
+}
+
+fn candidate_nodes(m: Match, all: Vec<Candidate>, ready: Vec<Ready>) -> Node {
+    let nodes: Vec<Node> = []
+    for i in m.from..m.from + m.count {
+        nodes.push(dict([
+            f("document_type", text(if all[i].is_product { "CATProduct" } else { "CATPart" })),
+            f("path", text(all[i].path)), f("sha256", text(ready[i].sha256)),
         ]))
     }
-    tuple(move all)
+    tuple(move nodes)
 }
 
 fn token_node(t: kit.product.Token) -> Node {
@@ -790,47 +862,55 @@ fn instance(s: kit.cfv.Stream, order: u64, definition_id: str, name: str, t: kit
 struct Assembly { node: Node, diagnostics: Vec<Node>, caps: Caps }
 
 fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha256: str, stack: Vec<str>) -> Assembly
-    needs { std.sys.Fs } fails { Stop } {
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
     let p = kit.product.read(a)?
-    let found = r.search(path)?
-    let notes = search_notes(r.searches[found])
     let names = definition_names(p)
+    let wanted: Vec<str> = []
+    for i in names { wanted.push(p.tables[0].tokens[i].value.clone()) }
+    let found = r.search(path, wanted)?
+    let notes = search_notes(r.searches[found])
     let matches: Vec<Match> = []
-    for i in names { matches.push(match_name(r.searches[found], p.tables[0].tokens[i].value)?) }
-    for m in matches {
-        if m.candidates.len() < 2 { continue }
-        let paths: Vec<Node> = []
-        for c in m.candidates { paths.push(text(c.path)) }
-        let shown = quoted(m.name)?
-        notes.push(note(
-            "catia.product.component_source_ambiguous",
-            "Multiple CATIA documents declare product name ${shown}; no source was selected without unique structural identity.", "warning",
-            [f("candidates", tuple(move paths)), f("definition_name", text(m.name)), f("selected", text(""))],
-        ))
-    }
+    let all: Vec<Candidate> = []
+    for name in wanted { matches.push(match_name(mut r.searches[found], name, mut all)?) }
     let active = stack.clone()
     active.push(path.clone())
+    for m in matches {
+        if m.count > 1 {
+            let paths: Vec<Node> = []
+            for i in m.from..m.from + m.count { paths.push(text(all[i].path)) }
+            let shown = quoted(m.name)?
+            notes.push(note(
+                "catia.product.component_source_ambiguous",
+                "Multiple CATIA documents declare product name ${shown}; no source was selected without unique structural identity.", "warning",
+                [f("candidates", tuple(move paths)), f("definition_name", text(m.name)), f("selected", text(""))],
+            ))
+        }
+        if m.count == 1 {
+            let closed = true
+            for open in active { if kit.product.lower(open) == kit.product.lower(all[m.from].path) { closed = false } }
+            all[m.from].builds = closed
+        }
+    }
+    let ready = prepare_all(all)
     let documents: Vec<Node> = []
     let features: u64 = 0
     let caps = Caps { assemblies: true }
     for i in 0..matches.len() {
-        if matches[i].candidates.len() != 1 { continue }
-        let source = matches[i].candidates[0].path.clone()
-        let is_active = false
-        for open in active { if kit.product.lower(open) == kit.product.lower(source) { is_active = true } }
-        if is_active {
+        if matches[i].count != 1 { continue }
+        let at = matches[i].from
+        let source = all[at].path.clone()
+        let built = std.mem.take(mut ready[at].built)
+        if built.is_none() {
             notes.push(note("catia.product.component_cycle", "Recursive CATIA product reference was not expanded: ${source}", "warning", []))
             continue
         }
-        let digest = matches[i].candidates[0].sha256.clone()
-        let data = std.mem.take(mut matches[i].candidates[0].data)
         try {
-            let doc = r.decode(source, move data, active)?
+            let doc = r.finish(source, mut all[at].archive, move built, active)?
             caps = caps.with(doc.caps)
             caps.component_documents = true
             features += doc.features.len()
-            matches[i].bodies = if matches[i].candidates[0].is_product { 0 } else { doc.bodies.len() }
-            matches[i].doc_id = "catia:document:${digest[0..20]}"
+            matches[i].bodies = if all[at].is_product { 0 } else { doc.bodies.len() }
+            matches[i].doc_id = "catia:document:${doc.sha256[0..20]}"
             documents.push(record("ComponentDocument", [
                 f("document", Node.Doc(std.Box.new(move doc))), f("id", text(matches[i].doc_id)),
             ]))
@@ -861,18 +941,18 @@ fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha25
     for i in 0..matches.len() {
         let m = matches[i]
         let x = t.tokens[names[i]]
-        let count = m.candidates.len()
+        let count = m.count
         if count == 1 { resolved += 1 } else { missing.push(text(m.name)) }
-        if count > 0 { retained.push(dict([f("candidates", candidate_nodes(m)), f("definition_name", text(m.name))])) }
-        let kind = if count != 1 { "reference" } else if m.candidates[0].is_product { "assembly" } else { "part" }
+        if count > 0 { retained.push(dict([f("candidates", candidate_nodes(m, all, ready)), f("definition_name", text(m.name))])) }
+        let kind = if count != 1 { "reference" } else if all[m.from].is_product { "assembly" } else { "part" }
         definitions.push(definition(
             "catia:definition:${i + 1}", m.name, kind, m.doc_id, m.bodies,
             if count == 1 { "catia.v5" } else { "" },
-            if count == 1 { m.candidates[0].path.clone() } else { "" },
-            if count == 1 { m.candidates[0].sha256.clone() } else { "" },
+            if count == 1 { all[m.from].path.clone() } else { "" },
+            if count == 1 { ready[m.from].sha256.clone() } else { "" },
             provenance(m.name, range_spans(s, x.at, x.length, "component-definition")),
             [
-                f("native_reference_candidates", candidate_nodes(m)),
+                f("native_reference_candidates", candidate_nodes(m, all, ready)),
                 f("native_reference_name", text(m.name)),
                 f("source_ambiguous", yes(count > 1)),
                 f("source_resolved", yes(count == 1)),
@@ -966,36 +1046,33 @@ fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha25
 /// Parses what Python's format probe checks, so a failure here means no reader takes the file.
 pub fn catia_probe(move data: Vec<u8>) -> kit.cfv.Archive fails { Stop } {
     let a = kit.cfv.parse(move data)?
+    check_archive(a)?
+    move a
+}
+
+fn check_archive(a: kit.cfv.Archive) fails { Stop } {
     let manifests: u64 = 0
     for s in a.outer.streams { if s.name == "KitInterchange" { manifests += 1 } }
     for n in a.nested { for s in n.streams { if s.name == "KitInterchange" { manifests += 1 } } }
     if manifests > 0 { fail kit.cfv.unported("a CATIA file with an embedded Kit document") }
     let _ = a.declarations()?
-    move a
 }
 
-fn CatiaReader.decode(mut r: CatiaReader, path: str, move data: Vec<u8>, stack: Vec<str>) -> Doc needs { std.sys.Fs } fails { Stop } {
-    r.document(path, catia_probe(move data)?, stack)?
-}
-
-/// Builds the neutral document. `stack` holds the products that are already open.
-pub fn CatiaReader.document(mut r: CatiaReader, path: str, a: kit.cfv.Archive, stack: Vec<str>) -> Doc needs { std.sys.Fs } fails { Stop } {
+/// Builds everything but the assembly. Touches no other file, so it can run on any thread.
+fn base_document(path: str, a: kit.cfv.Archive) -> Base needs { std.tasks.Tasks } fails { Stop } {
     let decls = a.declarations()?
     let parts = read_parts(a, decls)?
     let product = is_product_document(a, decls, parts, path)?
-    let digest = std.crypto.sha256(a.data)
+    let digest = hash_all(a, mut parts)
     let sha256 = std.enc.hex_str(digest)
     let doc = Doc {
-        assembly: none(), bodies: [], payloads: payloads(a, decls, parts, sha256, digest, product)?, caps: Caps {},
+        data: [], assembly: none(), bodies: [], payloads: payloads(a, decls, parts, sha256, digest, product)?, caps: Caps {},
         diagnostics: [], features: [], planes: [], metadata: container_metadata(a, decls, parts, product),
         source: none(), sha256: sha256.clone(),
     }
-    if product {
-        let Assembly { node, diagnostics, caps } = r.assembly(a, path, sha256, stack)?
-        doc.assembly = move node
-        doc.diagnostics = move diagnostics
-        doc.caps = caps
-    } else {
+    let release = kit.cfv.release(a.data)
+    doc.source = source_node(if release == "" { "CATIA V5" } else { release }, "V5_CFV2", "catia.v5", path, sha256)
+    if !product {
         let PartData { metadata, planes, feature, body, diagnostic } = part_data(a, decls, parts)?
         for field in move metadata { doc.metadata.push(move field) }
         doc.caps = Caps { bodies: true, history: true, planes: !planes.is_empty() }
@@ -1011,11 +1088,44 @@ pub fn CatiaReader.document(mut r: CatiaReader, path: str, a: kit.cfv.Archive, s
             _ => {}
         }
     }
-    let release = kit.cfv.release(a.data)
-    doc.source = source_node(if release == "" { "CATIA V5" } else { release }, "V5_CFV2", "catia.v5", path, sha256)
     doc.metadata = sorted(std.mem.take(mut doc.metadata))
+    if !product { seal(mut doc) }
+    Base { doc: move doc, product }
+}
+
+/// Adds the digest, which covers everything else in the document.
+fn seal(mut doc: Doc) {
     let semantic = doc_digest(doc)
     doc.metadata.push(f("catia.roundtrip_sha256", text(semantic)))
     doc.metadata = sorted(std.mem.take(mut doc.metadata))
-    move doc
+}
+
+/// Completes a document with its assembly and takes the file's bytes from `a`.
+fn CatiaReader.finish(mut r: CatiaReader, path: str, mut a: kit.cfv.Archive, move built: Option<Built>, stack: Vec<str>) -> Doc
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    if move built is .Some(made) {
+        match move made {
+            Built.Failed { stop } => fail move stop,
+            Built.Base { base } => {
+                let Base { doc, product } = move base
+                if product {
+                    let Assembly { node, diagnostics, caps } = r.assembly(a, path, doc.sha256, stack)?
+                    doc.assembly = move node
+                    doc.diagnostics = move diagnostics
+                    doc.caps = doc.caps.with(caps)
+                    seal(mut doc)
+                }
+                doc.data = std.mem.take(mut a.data)
+                return move doc
+            }
+        }
+    }
+    fail kit.cfv.unported("a component without data")
+}
+
+/// Builds the neutral document of an archive that passed the probe. `stack` holds the products already open.
+pub fn CatiaReader.document(mut r: CatiaReader, path: str, move a: kit.cfv.Archive, stack: Vec<str>) -> Doc
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Stop } {
+    let base = base_document(path, a)?
+    r.finish(path, mut a, .Some(Built.Base { base: move base }), stack)?
 }
