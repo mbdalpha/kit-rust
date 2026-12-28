@@ -1,0 +1,1021 @@
+namespace kit.doc
+
+const MAX_FILES: u64 = 4096
+const MAX_BYTES: u64 = 4294967296
+const MAX_DEPTH: u64 = 8
+
+/// A decoded stream that a container declaration names.
+struct Part {
+    decl: u64
+    stream: u64
+    kind: Kind
+    sha256: str
+    graph: Option<kit.cfv.Graph>
+}
+
+@derive(Copy, Eq)
+enum Kind { Features, Product, Cgm, Topology, BrepMode, Scene, Other }
+
+struct Rejected { path: str, reason: str, detail: str }
+
+struct Found { name: str, path: str, is_product: bool }
+
+/// Everything one component search saw. Assemblies in the same folder share it.
+struct Search {
+    roots: Vec<str>
+    found: Vec<Found>
+    rejected: Vec<Rejected>
+    limit: str
+    files: u64
+    bytes: u64
+}
+
+pub struct CatiaReader { searches: Vec<Search> }
+
+pub fn CatiaReader.new() -> CatiaReader { CatiaReader { searches: [] } }
+
+struct Candidate { path: str, is_product: bool, sha256: str, data: Vec<u8> }
+
+/// The files that declare one component name, in Python's order.
+struct Match { name: str, candidates: Vec<Candidate>, doc_id: str, bodies: u64 }
+
+fn span(stream: str, offset: u64, length: u64, kind: str) -> Node {
+    record("ProvenanceSpan", [f("length", int(length)), f("offset", int(offset)), f("record_kind", text(kind)), f("stream", text(stream))])
+}
+
+fn provenance(native_id: str, move spans: Vec<Node>) -> Node {
+    record("Provenance", [
+        f("adapter", text("catia.v5")),
+        f("attributes", dict([])),
+        f("confidence", real("1.0")),
+        f("native_id", text(native_id)),
+        f("spans", tuple(move spans)),
+    ])
+}
+
+fn diagnostic(code: str, message: str, severity: str, entity: str, move source: Node, move attributes: Node) -> Node {
+    record("Diagnostic", [
+        f("attributes", move attributes),
+        f("code", text(code)),
+        f("entity_id", text(entity)),
+        f("message", text(message)),
+        f("provenance", move source),
+        f("severity", choice("Severity", severity)),
+    ])
+}
+
+fn note(code: str, message: str, severity: str, move attributes: Vec<Field>) -> Node {
+    diagnostic(code, message, severity, "", none(), dict(move attributes))
+}
+
+/// The physical spans that hold a logical range of a stream.
+fn range_spans(s: kit.cfv.Stream, at: u64, length: u64, kind: str) -> Vec<Node> {
+    let spans: Vec<Node> = []
+    for e in s.extents {
+        let from = std.num.max(at, e.logical)
+        let to = std.num.min(at + length, e.logical + e.length)
+        if from < to { spans.push(span(s.name, e.physical + from - e.logical, to - from, kind)) }
+    }
+    move spans
+}
+
+fn physical(s: kit.cfv.Stream, at: u64) -> u64 {
+    for e in s.extents { if at >= e.logical && at < e.logical + e.length { return e.physical + at - e.logical } }
+    0
+}
+
+fn stream_spans(s: kit.cfv.Stream, kind: str) -> Vec<Node> {
+    let spans: Vec<Node> = []
+    for e in s.extents { spans.push(span(s.name, e.physical, e.length, kind)) }
+    move spans
+}
+
+fn is_cgm(d: [u8]) -> bool {
+    if d.len() < 17 || d[0] != 1 || kit.cfv.le32(d, 1) != d.len() - 5 { return false }
+    let a = kit.cfv.le32(d, 5)
+    if a == 0 || 9 + a + 4 > d.len() { return false }
+    let b = kit.cfv.le32(d, 9 + a)
+    if b == 0 || 13 + a + b > d.len() { return false }
+    std.bytes.eq(d[9..9 + a], d[13 + a..13 + a + b])
+}
+
+fn payload_kind(d: [u8]) -> Kind {
+    if is_cgm(d) { return .Cgm }
+    if std.bytes.starts_with(d, b"\x0f\x00\x01\x00\x00\x00\x00\x04\x00\x00\x00\x02\x00\x05\x00\x00\x008\x00\x00") { return .Topology }
+    if std.bytes.starts_with(d, b"\x04\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00") { return .BrepMode }
+    if kit.cfv.is_scene(d) { .Scene } else { .Other }
+}
+
+fn read_parts(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>) -> Vec<Part> fails { Stop } {
+    let parts: Vec<Part> = []
+    for i in 0..decls.len() {
+        let at = a.stream(decls[i].stream)?
+        if at is .Some(stream) {
+            let d = a.bytes(a.outer.streams[stream])
+            let kind: Option<Kind> = .None
+            let graph = kit.cfv.parse_graph(d)
+            if graph is .Some(g) {
+                let part = g.index("MechanicalPart").is_some()
+                let product = g.index("ASMPRODUCT").is_some()
+                if part != product { kind = .Some(if part { Kind.Features } else { Kind.Product }) }
+            }
+            if kind.is_none() { graph = .None }
+            parts.push(Part { decl: i, stream, kind: kind ?? payload_kind(d), sha256: sha256_hex(d), graph: move graph })
+        }
+    }
+    move parts
+}
+
+fn suffix(path: str) -> str {
+    let name = file_name(path)
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == 46 { from += 1 }
+    let d: [u8] = name
+    let dot: u64 = std.bytes.rfind(d, b".") ?? 0
+    if dot <= from { return "" }
+    kit.product.lower(name[dot..name.len()])
+}
+
+fn file_name(path: str) -> str {
+    let d: [u8] = path
+    if std.bytes.rfind(d, b"/") is .Some(i) { return path[i + 1..path.len()].clone() }
+    path.clone()
+}
+
+fn parent(path: str) -> str {
+    let d: [u8] = path
+    let i: u64 = std.bytes.rfind(d, b"/") ?? 0
+    if i == 0 { return "/" }
+    path[0..i].clone()
+}
+
+fn join(folder: str, name: str) -> str { if folder == "/" { "/${name}" } else { "${folder}/${name}" } }
+
+fn kind_of(parts: Vec<Part>, decl: u64) -> Kind {
+    for p in parts { if p.decl == decl { return p.kind } }
+    .Other
+}
+
+fn conflict() -> Stop { kit.cfv.unported("a CATIA file whose document roots contradict each other") }
+
+/// Whether the declarations describe a product. None when they name neither kind.
+fn declared_product(decls: Vec<kit.cfv.Decl>, parts: Vec<Part>) -> Option<bool> fails { Stop } {
+    let part: Option<u64> = .None
+    let product: Option<u64> = .None
+    for i in 0..decls.len() {
+        if decls[i].class_name == "CATPrtCont" {
+            if part.is_some() { fail conflict() }
+            part = .Some(i)
+        }
+        if decls[i].class_name == "CATProdCont" {
+            if product.is_some() { fail conflict() }
+            product = .Some(i)
+        }
+    }
+    if part is .Some(p) {
+        if kind_of(parts, p) == .Product { fail conflict() }
+        if product is .Some(q) {
+            if decls[p].base_class != "CATProdCont" { fail conflict() }
+            match kind_of(parts, q) { .Product | .Other => {}, _ => fail conflict() }
+        }
+        return .Some(false)
+    }
+    if product is .Some(q) {
+        if kind_of(parts, q) == .Features { fail conflict() }
+        return .Some(true)
+    }
+    .None
+}
+
+fn is_product_document(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<Part>, path: str) -> bool fails { Stop } {
+    let declared = declared_product(decls, parts)?
+    let format: Option<bool> = .None
+    if a.stream("Format")? is .Some(i) {
+        let d = a.bytes(a.outer.streams[i])
+        let part = kit.cfv.find(d, b"CATPart").is_some()
+        let product = kit.cfv.find(d, b"CATProduct").is_some()
+        if part && product { fail conflict() }
+        if part || product { format = .Some(product) }
+    }
+    if declared is .Some(x) { if format is .Some(y) { if x != y { fail conflict() } } }
+    let detected = if declared.is_some() { declared } else { format }
+    if detected.is_none() {
+        try {
+            let _ = kit.product.read(a)?
+            detected = .Some(true)
+        } catch {
+            Stop.Refused { .. } => {},
+            Stop.Unported { why } => fail Stop.Unported { why: move why },
+        }
+    }
+    let ending = suffix(path)
+    if detected is .Some(product) {
+        if (ending == ".catpart" && product) || (ending == ".catproduct" && !product) {
+            fail kit.cfv.unported("a CATIA file whose suffix contradicts its content")
+        }
+        return product
+    }
+    if ending == ".catpart" { return false }
+    if ending == ".catproduct" { return true }
+    fail kit.cfv.unported("a CATIA file that is neither a part nor a product")
+}
+
+fn payload(
+    id: str, format: str, kind: str, schema: str, sha256: str, move data: Vec<u8>, stream: str,
+    move source: Node, move attributes: Vec<Field>, role: str, extension: str,
+) -> Node {
+    record("BrepPayload", [
+        f("attributes", dict(move attributes)),
+        f("data", Node.Blob(move data)),
+        f("file_extension", text(extension)),
+        f("format_id", text(format)),
+        f("id", text(id)),
+        f("kind", text(kind)),
+        f("provenance", move source),
+        f("role", choice("PayloadRole", role)),
+        f("schema", text(schema)),
+        f("sha256", text(sha256)),
+        f("source_stream", text(stream)),
+    ])
+}
+
+fn part_payload(a: kit.cfv.Archive, d: kit.cfv.Decl, p: Part, mut ids: Vec<str>) -> Node fails { Stop } {
+    let named: (str, str, str, str, str) = match p.kind {
+        .Features => ("catia:native-feature-graph", "catia.v5.osmx", "native_feature_graph", "feature_history", ".osmx"),
+        .Product => ("catia:native-product-graph", "catia.v5.osmx", "native_product_graph", "assembly_structure", ".osmx"),
+        .Cgm => ("catia:native-cgm", "catia.cgm", "native_brep", "brep", ".cgm"),
+        .Topology => ("catia:native-brep-topology", "catia.v5.mfbrp", "brep_topology", "brep", ".mfbrp"),
+        .BrepMode => ("catia:native-brep-mode", "catia.v5.brep-mode", "brep_mode", "brep", ".bin"),
+        .Scene => ("catia:native-tessellation", "catia.cgr", "native_tessellation", "tessellation", ".cgr"),
+        .Other => ("catia:native-container:${d.ordinal}", "catia.v5.cfv2.stream", "native_container", "auxiliary", ".bin"),
+    }
+    let id = named.0.clone()
+    if ids.contains(id) { id = "${id}:${d.ordinal}" }
+    if ids.contains(id) { fail kit.cfv.unported("a CATIA file with duplicate payload identifiers") }
+    ids.push(id.clone())
+    let s = a.outer.streams[p.stream]
+    payload(
+        id, named.1, named.2, d.class_name, p.sha256, a.bytes(s).to_vec(), s.name,
+        provenance("${d.class_name}:${d.ordinal}", stream_spans(s, named.2)),
+        [
+            f("base_class", text(d.base_class)),
+            f("declaration_ordinal", int(d.ordinal)),
+            f("extent_count", int(s.extents.len())),
+            f("logical_length", int(s.length)),
+        ],
+        named.3, named.4,
+    )
+}
+
+fn payloads(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<Part>, sha256: str, digest: [u8], product: bool) -> Vec<Node> fails { Stop } {
+    let size = a.data.len()
+    let schema = if product { "CATProduct" } else { "CATPart" }
+    let all: Vec<Node> = [
+        payload(
+            "catia:native-document", "catia.v5.cfv2", "native_document", schema, sha256, a.data.clone(), "V5_CFV2",
+            provenance(schema, [span("V5_CFV2", 0, size, "native-document")]),
+            [f("outer_directory_length", int(a.outer.length)), f("outer_directory_offset", int(a.outer.offset))],
+            "document", if product { ".catproduct" } else { ".catpart" },
+        ),
+        payload(
+            "catia:native-document-binding", "catia.v5.sha256", "native_document_binding", "sha256",
+            sha256_hex(digest), digest.to_vec(), "V5_CFV2",
+            provenance(sha256, [span("V5_CFV2", 0, size, "native-document-binding")]),
+            [], "verification", ".sha256",
+        ),
+    ]
+    let ids: Vec<str> = []
+    for p in parts { all.push(part_payload(a, decls[p.decl], p, mut ids)?) }
+    move all
+}
+
+fn name_and_length(s: kit.cfv.Stream) -> Node { tuple([text(s.name), int(s.length)]) }
+
+fn container_metadata(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<Part>, product: bool) -> Vec<Field> {
+    let classes: Vec<Node> = []
+    for d in decls { classes.push(tuple([int(d.ordinal), text(d.class_name), text(d.base_class), text(d.stream)])) }
+    let declared: Vec<Node> = []
+    for p in parts {
+        let s = a.outer.streams[p.stream]
+        let d = decls[p.decl]
+        declared.push(dict([
+            f("base_class", text(d.base_class)),
+            f("class_name", text(d.class_name)),
+            f("descriptor_offset", int(s.descriptor)),
+            f("extent_count", int(s.extents.len())),
+            f("logical_length", int(s.length)),
+            f("ordinal", int(d.ordinal)),
+            f("sha256", text(p.sha256)),
+            f("stream_name", text(d.stream)),
+        ]))
+    }
+    let records: Vec<Node> = []
+    let names: Vec<Node> = []
+    for i in 0..a.outer.streams.len() {
+        let s = a.outer.streams[i]
+        let extents: Vec<Node> = []
+        for e in s.extents {
+            extents.push(dict([
+                f("flags", int(e.flags)), f("logical_offset", int(e.logical)),
+                f("physical_length", int(e.length)), f("physical_offset", int(e.physical)),
+            ]))
+        }
+        records.push(dict([
+            f("descriptor_offset", int(s.descriptor)), f("extents", tuple(move extents)),
+            f("index", int(i)), f("logical_length", int(s.length)), f("name", text(s.name)),
+        ]))
+        names.push(name_and_length(s))
+    }
+    let nested: Vec<Node> = []
+    for n in a.nested {
+        let inner: Vec<Node> = []
+        for s in n.streams { inner.push(name_and_length(s)) }
+        nested.push(dict([
+            f("length", int(n.length)), f("offset", int(n.offset)),
+            f("physical_base", int(n.base)), f("streams", tuple(move inner)),
+        ]))
+    }
+    let wrappers: Vec<Node> = []
+    for key in [
+        "container_classes", "container_compatibility", "document_type", "embedded_source_application_version",
+        "embedded_source_attributes", "embedded_source_container_version", "embedded_source_format_id",
+        "embedded_source_path", "embedded_source_sha256", "nested_directory_count", "outer_directory_length",
+        "outer_directory_offset", "outer_streams", "roundtrip_sha256",
+    ] { wrappers.push(text("catia.${key}")) }
+    [
+        f("catia.container_classes", tuple(move classes)),
+        f("catia.container_declarations", tuple(move declared)),
+        f("catia.document_type", text(if product { "CATProduct" } else { "CATPart" })),
+        f("catia.nested_directories", tuple(move nested)),
+        f("catia.nested_directory_count", int(a.nested.len())),
+        f("catia.outer_directory_length", int(a.outer.length)),
+        f("catia.outer_directory_offset", int(a.outer.offset)),
+        f("catia.outer_stream_records", tuple(move records)),
+        f("catia.outer_streams", tuple(move names)),
+        f("kit.wrapper_metadata_keys", tuple(move wrappers)),
+    ]
+}
+
+fn only(parts: Vec<Part>, kind: Kind) -> u64 fails { Stop } {
+    let found: Option<u64> = .None
+    for i in 0..parts.len() {
+        if parts[i].kind != kind { continue }
+        if found.is_some() { fail kit.cfv.unported("a CATPart with several feature or product graphs") }
+        found = .Some(i)
+    }
+    if found is .Some(i) { return i }
+    fail kit.cfv.unported("a CATPart without one feature graph and one product graph")
+}
+
+fn values(g: kit.cfv.Graph) -> Node {
+    let all: Vec<Node> = Vec.with_capacity(g.symbols.len())
+    for s in g.symbols { all.push(text(s.value)) }
+    tuple(move all)
+}
+
+/// The distinct non-empty symbols, in order of first use.
+fn distinct(g: kit.cfv.Graph) -> Vec<str> {
+    let seen: std.Map<str, bool> = std.Map.with_capacity(g.symbols.len())
+    let all: Vec<str> = []
+    for s in g.symbols {
+        if s.value.len() == 0 || seen.contains_str(s.value) { continue }
+        let _ = seen.put(s.value.clone(), true)
+        all.push(s.value.clone())
+    }
+    move all
+}
+
+fn texts(all: Vec<str>) -> Node {
+    let nodes: Vec<Node> = Vec.with_capacity(all.len())
+    for s in all { nodes.push(text(s)) }
+    tuple(move nodes)
+}
+
+fn graph_metadata(s: kit.cfv.Stream, p: Part, g: kit.cfv.Graph, class_name: str) -> Node {
+    dict([
+        f("class_name", text(class_name)),
+        f("logical_length", int(s.length)),
+        f("sha256", text(p.sha256)),
+        f("stream_name", text(s.name)),
+        f("symbol_count", int(g.symbols.len())),
+        f("symbol_data_offset", int(g.symbols_at)),
+        f("symbol_table_offset", int(g.table)),
+        f("version", text(g.version)),
+    ])
+}
+
+fn vector(x: str, y: str, z: str) -> Node { record("Vector3", [f("x", real(x)), f("y", real(y)), f("z", real(z))]) }
+
+fn axis(i: u64) -> Node {
+    match i % 3 {
+        0 => vector("1.0", "0.0", "0.0"),
+        1 => vector("0.0", "1.0", "0.0"),
+        _ => vector("0.0", "0.0", "1.0"),
+    }
+}
+
+fn symbol_source(s: kit.cfv.Stream, symbol: kit.cfv.Symbol, kind: str) -> Node {
+    provenance("${s.name}:${symbol.at}", range_spans(s, symbol.at, symbol.value.len(), kind))
+}
+
+fn planes(s: kit.cfv.Stream, g: kit.cfv.Graph) -> Vec<Node> {
+    let all: Vec<Node> = []
+    let count = g.symbols.len()
+    let first = (g.index("GSMPlane") ?? count) + 1
+    let end: u64 = g.index("_PartAlgoConfigUUID") ?? 0
+    if first >= count || end < 2 { return move all }
+    let at: [u64; 3] = [first, end - 2, end - 1]
+    let xy = g.symbols[at[0]].value
+    let yz = g.symbols[at[1]].value
+    let zx = g.symbols[at[2]].value
+    if xy == "" || yz == "" || zx == "" || xy == yz || yz == zx || xy == zx { return move all }
+    for i in 0..3 {
+        let symbol = g.symbols[at[i]]
+        all.push(record("SupportPlane", [
+            f("attributes", dict([f("native_class", text("GSMPlane")), f("principal_index", int(i))])),
+            f("id", text("catia:plane:${i + 1}")),
+            f("name", text(symbol.value)),
+            f("offset_parameter_id", none()),
+            f("provenance", symbol_source(s, symbol, "reference-plane")),
+            f("support_selection_id", none()),
+            f("transform", record("Transform", [
+                f("origin", vector("0.0", "0.0", "0.0")),
+                f("x_axis", axis(i)), f("y_axis", axis(i + 1)), f("z_axis", axis(i + 2)),
+            ])),
+        ]))
+    }
+    move all
+}
+
+struct PartData { metadata: Vec<Field>, planes: Vec<Node>, feature: Node, body: Node, diagnostic: Node }
+
+fn symbol_after(g: kit.cfv.Graph, value: str) -> str {
+    if g.after(value) is .Some(i) { g.symbols[i].value.clone() } else { "" }
+}
+
+fn part_data(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<Part>) -> PartData fails { Stop } {
+    let p = parts[only(parts, .Features)?]
+    let q = parts[only(parts, .Product)?]
+    let s = a.outer.streams[p.stream]
+    let d = decls[p.decl]
+    let native_id = "${d.class_name}:${d.ordinal}"
+    if p.graph is .Some(g) {
+        if q.graph is .Some(product) {
+            let product_name = symbol_after(product, "ASMPRODUCT")
+            let part_name = symbol_after(g, "MechanicalPart")
+            let body_name = symbol_after(g, "MMAlias")
+            if body_name == "" { body_name = product_name.clone() }
+            if body_name == "" { body_name = part_name.clone() }
+            if body_name == "" { body_name = "PartBody" }
+            let native = distinct(g)
+            let body_source = if g.after("MMAlias") is .Some(i) { symbol_source(s, g.symbols[i], "body-alias") }
+                else { provenance(native_id, stream_spans(s, "native-feature-graph")) }
+            let feature = record("FeatureStep", [
+                f("attributes", dict([
+                    f("native_payload_id", text("catia:native-feature-graph")),
+                    f("native_symbols", texts(native)),
+                    f("symbol_count", int(g.symbols.len())),
+                ])),
+                f("configuration_states", empty()),
+                f("definition", record("NativeFeatureDefinition", [
+                    f("format_id", text("catia.v5.osmx")),
+                    f("object_data", dict([
+                        f("native_payload_id", text("catia:native-feature-graph")),
+                        f("symbol_data_offset", int(g.symbols_at)),
+                        f("symbol_table_offset", int(g.table)),
+                        f("symbols", values(g)),
+                        f("version", text(g.version)),
+                    ])),
+                    f("type_id", text(d.class_name)),
+                ])),
+                f("id", text("catia:feature:graph")),
+                f("input_feature_ids", empty()),
+                f("kind", choice("FeatureKind", "native")),
+                f("name", text("CATIA native feature graph")),
+                f("operation", none()),
+                f("order", int(0)),
+                f("output_body_ids", empty()),
+                f("parameter_ids", empty()),
+                f("provenance", provenance(native_id, stream_spans(s, "native-feature-graph"))),
+                f("selection_ids", empty()),
+                f("sketch_id", none()),
+                f("suppressed", yes(false)),
+            ])
+            let body = record("Body", [
+                f("attributes", dict([f("native_class", text("MMAlias")), f("native_part_name", text(part_name))])),
+                f("final_feature_id", text("catia:feature:graph")),
+                f("id", text("catia:body:1")),
+                f("material_id", none()),
+                f("name", text(body_name)),
+                f("provenance", move body_source),
+                f("topology", record("TopologySummary", [
+                    f("bounding_box", none()), f("edge_count", int(0)), f("face_count", int(0)),
+                    f("shell_count", int(0)), f("solid_count", int(0)), f("surface_area", none()),
+                    f("valid", none()), f("vertex_count", int(0)), f("volume", none()),
+                ])),
+            ])
+            return PartData {
+                metadata: [
+                    f("catia.product_name", text(product_name)),
+                    f("catia.internal_part_name", text(part_name)),
+                    f("catia.body_name", text(body_name)),
+                    f("catia.native_symbols", texts(native)),
+                    f("catia.product_symbols", values(product)),
+                    f("catia.part_symbols", values(g)),
+                    f("catia.osmx_streams", tuple([
+                        graph_metadata(a.outer.streams[q.stream], q, product, decls[q.decl].class_name),
+                        graph_metadata(s, p, g, d.class_name),
+                    ])),
+                ],
+                planes: planes(s, g),
+                feature: move feature,
+                body: move body,
+                diagnostic: diagnostic(
+                    "catia.part.native_graph_retained",
+                    "The exact native feature graph, symbol table, bodies, and reference planes are retained; proprietary object records remain native.",
+                    "info", "catia:feature:graph",
+                    provenance(native_id, stream_spans(s, "native-feature-graph")),
+                    dict([f("native_symbols", texts(native)), f("symbol_count", int(g.symbols.len()))]),
+                ),
+            }
+        }
+    }
+    fail kit.cfv.unported("a CATPart without decoded graphs")
+}
+
+fn quoted(s: str) -> str fails { Stop } {
+    for c in s.chars() {
+        if !kit.unicode.is_printable(c) { fail kit.cfv.unported("an unprintable name in a CATIA diagnostic") }
+    }
+    kit.pytext.repr_printable(s)
+}
+
+fn search_roots(path: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
+    let folder = parent(path)
+    s.roots.push(folder.clone())
+    let name = kit.product.lower(file_name(folder))
+    if name != ".catproduct" && name != "catproduct" { return }
+    let other = join(parent(folder), ".CATPart")
+    let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.stat(other)?.kind) } catch { _ => .None }
+    if kind is .Some(k) {
+        match k {
+            .Dir => s.roots.push(move other),
+            .Symlink => s.rejected.push(Rejected { path: move other, reason: "reparse_root", detail: "" }),
+            _ => s.rejected.push(Rejected { path: move other, reason: "root_is_not_directory", detail: "" }),
+        }
+        return
+    }
+    if std.sys.Fs.exists(other) catch { _ => true } { fail kit.cfv.unported("an unreadable component folder") }
+    let shown = quoted(other)?
+    s.rejected.push(Rejected { path: move other, reason: "unavailable_root", detail: "[Errno 2] No such file or directory: ${shown}" })
+}
+
+/// The product name a candidate declares, or None when Python would skip the file.
+fn declared_name(path: str) -> Option<str> needs { std.sys.Fs } fails { Stop } {
+    let data = std.sys.Fs.read(path) catch { _ => return .None }
+    try {
+        let archive = kit.cfv.parse(move data)?
+        .Some(kit.product.read(archive)?.root_name())
+    } catch {
+        Stop.Refused { .. } => .None,
+        Stop.Unported { why } => fail Stop.Unported { why: move why },
+    }
+}
+
+fn scan_root(root: str, mut s: Search) needs { std.sys.Fs } fails { Stop } {
+    let pending: Vec<(str, u64)> = [(root.clone(), 0)]
+    let next: u64 = 0
+    while next < pending.len() {
+        let folder = pending[next].0.clone()
+        let depth = pending[next].1
+        next += 1
+        let entries = std.sys.Fs.list(folder) catch { _ => fail kit.cfv.unported("an unreadable component folder") }
+        for e in entries {
+            for b in std.bytes.of_str(e.name) {
+                if b > 127 { fail kit.cfv.unported("a component folder with non-ASCII file names") }
+            }
+        }
+        entries.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering =>
+            let folded = kit.product.lower(a.name).cmp(kit.product.lower(b.name))
+            if folded != .Equal { folded } else { a.name.cmp(b.name) }
+        })
+        for e in entries {
+            let path = join(folder, e.name)
+            match e.kind {
+                .Symlink => s.rejected.push(Rejected { path: move path, reason: "reparse_point", detail: "" }),
+                .Dir => {
+                    if depth >= MAX_DEPTH {
+                        s.limit = "depth"
+                        return
+                    }
+                    pending.push((move path, depth + 1))
+                }
+                .File => {
+                    let ending = suffix(path)
+                    if ending != ".catpart" && ending != ".catproduct" { continue }
+                    let info = std.sys.Fs.stat(path) catch { _ => fail kit.cfv.unported("an unreadable component file") }
+                    let size = info.len
+                    if s.files >= MAX_FILES {
+                        s.limit = "files"
+                        return
+                    }
+                    if size > MAX_BYTES - s.bytes {
+                        s.limit = "total_bytes"
+                        return
+                    }
+                    s.files += 1
+                    s.bytes += size
+                    if declared_name(path)? is .Some(name) {
+                        s.found.push(Found { name: move name, path: move path, is_product: ending == ".catproduct" })
+                    }
+                }
+                .Other => {}
+            }
+        }
+    }
+}
+
+fn CatiaReader.search(mut r: CatiaReader, path: str) -> u64 needs { std.sys.Fs } fails { Stop } {
+    let s = Search { roots: [], found: [], rejected: [], limit: "", files: 0, bytes: 0 }
+    search_roots(path, mut s)?
+    for i in 0..r.searches.len() {
+        if r.searches[i].roots == s.roots { return i }
+    }
+    for i in 0..s.roots.len() {
+        let root = s.roots[i].clone()
+        scan_root(root, mut s)?
+        if s.limit != "" { break }
+    }
+    r.searches.push(move s)
+    r.searches.len() - 1
+}
+
+fn search_notes(s: Search) -> Vec<Node> {
+    let notes: Vec<Node> = []
+    for r in s.rejected {
+        notes.push(note(
+            "catia.product.component_search_rejected", "CATIA component discovery rejected ${r.path}: ${r.reason}.", "info",
+            [f("detail", text(r.detail)), f("path", text(r.path)), f("reason", text(r.reason))],
+        ))
+    }
+    if s.limit != "" {
+        notes.push(note(
+            "catia.product.component_search_limit", "CATIA component discovery stopped at the configured ${s.limit} limit.", "warning",
+            [
+                f("files", int(s.files)), f("limit", text(s.limit)), f("max_depth", int(MAX_DEPTH)),
+                f("max_files", int(MAX_FILES)), f("max_total_bytes", int(MAX_BYTES)), f("total_bytes", int(s.bytes)),
+            ],
+        ))
+    }
+    move notes
+}
+
+fn definition_names(p: kit.product.Product) -> Vec<u64> {
+    let first: Vec<u64> = []
+    for o in p.occurrences {
+        let name = p.tables[0].tokens[o.definition].value
+        let known = false
+        for i in first { if p.tables[0].tokens[i].value == name { known = true } }
+        if !known { first.push(o.definition) }
+    }
+    move first
+}
+
+fn match_name(s: Search, name: str) -> Match needs { std.sys.Fs } fails { Stop } {
+    let candidates: Vec<Candidate> = []
+    for c in s.found {
+        if c.name != name { continue }
+        let data = std.sys.Fs.read(c.path) catch { _ => fail kit.cfv.unported("a component that changed while it was read") }
+        let sha256 = sha256_hex(data)
+        candidates.push(Candidate { path: c.path.clone(), is_product: c.is_product, sha256: move sha256, data: move data })
+    }
+    candidates.sort_by({ (a: Candidate, b: Candidate) -> std.Ordering =>
+        let folded = kit.product.lower(a.path).cmp(kit.product.lower(b.path))
+        if folded != .Equal { folded } else { a.path.cmp(b.path) }
+    })
+    Match { name: name.clone(), candidates: move candidates, doc_id: "", bodies: 0 }
+}
+
+fn candidate_nodes(m: Match) -> Node {
+    let all: Vec<Node> = []
+    for c in m.candidates {
+        all.push(dict([
+            f("document_type", text(if c.is_product { "CATProduct" } else { "CATPart" })),
+            f("path", text(c.path)), f("sha256", text(c.sha256)),
+        ]))
+    }
+    tuple(move all)
+}
+
+fn token_node(t: kit.product.Token) -> Node {
+    dict([f("encoding", text(t.encoding)), f("length", int(t.length)), f("offset", int(t.at)), f("value", text(t.value))])
+}
+
+fn table_node(a: kit.cfv.Archive, t: kit.product.Table) -> Node {
+    let all: Vec<Node> = []
+    for x in t.tokens { all.push(token_node(x)) }
+    let s = a.outer.streams[t.stream]
+    dict([
+        f("root_name", text(t.tokens[1].value)),
+        f("stream_descriptor_offset", int(s.descriptor)),
+        f("stream_name", text(s.name)),
+        f("table_offset", int(t.tokens[0].at)),
+        f("tokens", tuple(move all)),
+    ])
+}
+
+fn unused_nodes(p: kit.product.Product) -> Node {
+    let all: Vec<Node> = []
+    for i in p.unused { all.push(token_node(p.tables[0].tokens[i])) }
+    tuple(move all)
+}
+
+fn definition(
+    id: str, name: str, kind: str, doc_id: str, bodies: u64, format: str, path: str, sha256: str,
+    move source: Node, move attributes: Vec<Field>,
+) -> Node {
+    let ids: Vec<Node> = []
+    for i in 0..bodies { ids.push(text("catia:body:${i + 1}")) }
+    record("ComponentDefinition", [
+        f("attributes", dict(move attributes)),
+        f("body_ids", tuple(move ids)),
+        f("bounding_box", none()),
+        f("configuration_id", text("")),
+        f("configuration_name", text("")),
+        f("document_id", text(doc_id)),
+        f("id", text(id)),
+        f("kind", choice("ComponentKind", kind)),
+        f("mesh_ids", empty()),
+        f("name", text(name)),
+        f("provenance", move source),
+        f("source_format_id", text(format)),
+        f("source_path", text(path)),
+        f("source_sha256", text(sha256)),
+    ])
+}
+
+fn identity() -> Node {
+    let cells: Vec<Node> = []
+    for i in 0..16 { cells.push(real(if i % 5 == 0 { "1.0" } else { "0.0" })) }
+    record("Matrix4", [f("values", tuple(move cells))])
+}
+
+fn instance(s: kit.cfv.Stream, order: u64, definition_id: str, name: str, t: kit.product.Token, number: str) -> Node {
+    record("ComponentInstance", [
+        f("attributes", dict([
+            f("native_definition_name", text(name)),
+            f("native_string_logical_offset", int(t.at)),
+            f("native_string_physical_offset", int(physical(s, t.at))),
+            f("transform_resolved", yes(false)),
+            f("transform_source", text("exact_native_payload")),
+        ])),
+        f("configuration_id", text("")),
+        f("configuration_name", text("")),
+        f("definition_id", text(definition_id)),
+        f("exclude_from_bom", yes(false)),
+        f("fixed", yes(false)),
+        f("flexible", yes(false)),
+        f("hidden", yes(false)),
+        f("id", text("catia:instance:${order + 1}")),
+        f("name", text(t.value)),
+        f("order", int(order)),
+        f("owner_definition_id", text("catia:assembly:root")),
+        f("provenance", provenance(t.value, range_spans(s, t.at, t.length, "component-instance"))),
+        f("reference_number", text(number)),
+        f("suppressed", yes(false)),
+        f("transform", identity()),
+    ])
+}
+
+struct Assembly { node: Node, diagnostics: Vec<Node>, caps: Caps }
+
+fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha256: str, stack: Vec<str>) -> Assembly
+    needs { std.sys.Fs } fails { Stop } {
+    let p = kit.product.read(a)?
+    let found = r.search(path)?
+    let notes = search_notes(r.searches[found])
+    let names = definition_names(p)
+    let matches: Vec<Match> = []
+    for i in names { matches.push(match_name(r.searches[found], p.tables[0].tokens[i].value)?) }
+    for m in matches {
+        if m.candidates.len() < 2 { continue }
+        let paths: Vec<Node> = []
+        for c in m.candidates { paths.push(text(c.path)) }
+        let shown = quoted(m.name)?
+        notes.push(note(
+            "catia.product.component_source_ambiguous",
+            "Multiple CATIA documents declare product name ${shown}; no source was selected without unique structural identity.", "warning",
+            [f("candidates", tuple(move paths)), f("definition_name", text(m.name)), f("selected", text(""))],
+        ))
+    }
+    let active = stack.clone()
+    active.push(path.clone())
+    let documents: Vec<Node> = []
+    let features: u64 = 0
+    let caps = Caps { assemblies: true }
+    for i in 0..matches.len() {
+        if matches[i].candidates.len() != 1 { continue }
+        let source = matches[i].candidates[0].path.clone()
+        let is_active = false
+        for open in active { if kit.product.lower(open) == kit.product.lower(source) { is_active = true } }
+        if is_active {
+            notes.push(note("catia.product.component_cycle", "Recursive CATIA product reference was not expanded: ${source}", "warning", []))
+            continue
+        }
+        let digest = matches[i].candidates[0].sha256.clone()
+        let data = std.mem.take(mut matches[i].candidates[0].data)
+        try {
+            let doc = r.decode(source, move data, active)?
+            caps = caps.with(doc.caps)
+            caps.component_documents = true
+            features += doc.features.len()
+            matches[i].bodies = if matches[i].candidates[0].is_product { 0 } else { doc.bodies.len() }
+            matches[i].doc_id = "catia:document:${digest[0..20]}"
+            documents.push(record("ComponentDocument", [
+                f("document", Node.Doc(std.Box.new(move doc))), f("id", text(matches[i].doc_id)),
+            ]))
+        } catch {
+            Stop.Refused { message } => notes.push(note(
+                "catia.product.component_decode_failed", "CATIA component could not be decoded: ${source}: ${message}", "warning",
+                [f("definition_name", text(matches[i].name))],
+            )),
+            Stop.Unported { why } => fail Stop.Unported { why: move why },
+        }
+    }
+    let t = p.tables[0]
+    let s = a.outer.streams[t.stream]
+    let table_at = t.tokens[0].at
+    let root = t.tokens[1]
+    let definitions: Vec<Node> = [definition(
+        "catia:assembly:root", root.value, "assembly", "", 0, "catia.v5", path, sha256,
+        provenance("ASMPRODUCT", range_spans(s, root.at, root.length, "product-name")),
+        [
+            f("native_string_table_logical_offset", int(table_at)),
+            f("native_string_table_physical_offset", int(physical(s, table_at))),
+            f("native_structure", text("ASMPRODUCT")),
+        ],
+    )]
+    let missing: Vec<Node> = []
+    let resolved: u64 = 0
+    let retained: Vec<Node> = []
+    for i in 0..matches.len() {
+        let m = matches[i]
+        let x = t.tokens[names[i]]
+        let count = m.candidates.len()
+        if count == 1 { resolved += 1 } else { missing.push(text(m.name)) }
+        if count > 0 { retained.push(dict([f("candidates", candidate_nodes(m)), f("definition_name", text(m.name))])) }
+        let kind = if count != 1 { "reference" } else if m.candidates[0].is_product { "assembly" } else { "part" }
+        definitions.push(definition(
+            "catia:definition:${i + 1}", m.name, kind, m.doc_id, m.bodies,
+            if count == 1 { "catia.v5" } else { "" },
+            if count == 1 { m.candidates[0].path.clone() } else { "" },
+            if count == 1 { m.candidates[0].sha256.clone() } else { "" },
+            provenance(m.name, range_spans(s, x.at, x.length, "component-definition")),
+            [
+                f("native_reference_candidates", candidate_nodes(m)),
+                f("native_reference_name", text(m.name)),
+                f("source_ambiguous", yes(count > 1)),
+                f("source_resolved", yes(count == 1)),
+            ],
+        ))
+    }
+    let instances: Vec<Node> = []
+    for order in 0..p.occurrences.len() {
+        let o = p.occurrences[order]
+        let name = t.tokens[o.definition].value
+        for i in 0..matches.len() {
+            if matches[i].name == name {
+                instances.push(instance(s, order, "catia:definition:${i + 1}", name, t.tokens[o.instance], o.number))
+            }
+        }
+    }
+    let tables: Vec<Node> = []
+    let alternatives: Vec<Node> = []
+    for i in 0..p.tables.len() {
+        if i > 0 && p.tables[i].tokens.len() < 2 { continue }
+        tables.push(table_node(a, p.tables[i]))
+        if i > 0 { alternatives.push(table_node(a, p.tables[i])) }
+    }
+    if !alternatives.is_empty() {
+        notes.push(note(
+            "catia.product.root_ambiguous",
+            "Multiple CATIA product tables were retained; the deterministic Data-first table supplies normalized assembly semantics.", "warning",
+            [f("alternatives", tuple(move alternatives)), f("selected", table_node(a, t))],
+        ))
+    }
+    if !p.unused.is_empty() {
+        notes.push(note(
+            "catia.product.native_tokens_retained",
+            "CATIA product tokens without verified occurrence roles remain available as ordered native records.", "info",
+            [f("tokens", unused_nodes(p))],
+        ))
+    }
+    if !missing.is_empty() {
+        notes.push(note(
+            "catia.product.component_sources_missing",
+            "${missing.len()} CATProduct component sources could not be resolved by internal product name.", "info",
+            [f("definition_names", tuple(move missing))],
+        ))
+    }
+    let instance_count = instances.len()
+    if instance_count > 0 {
+        notes.push(note(
+            "catia.product.transforms_unresolved",
+            "CATProduct occurrence order and names are decoded; proprietary position records remain byte-exact in the native payload and unresolved transforms retain the identity default.", "warning",
+            [f("instance_count", int(instance_count)), f("resolved_count", int(0)), f("unresolved_default", text("identity"))],
+        ))
+    }
+    notes.push(note(
+        "catia.product.constraints_unresolved",
+        "CATProduct connector and constraint records remain byte-exact in the native payload; no semantic mates are asserted without a verified decoder.", "info", [],
+    ))
+    let attributes = dict([
+        f("constraint_status", text("native-only")),
+        f("linked_document_count", int(documents.len())),
+        f("linked_feature_count", int(features)),
+        f("linked_sketch_count", int(0)),
+        f("native_definition_count", int(matches.len())),
+        f("native_instance_count", int(instance_count)),
+        f("native_reference_candidates", tuple(move retained)),
+        f("native_stream", text(s.name)),
+        f("native_string_count", int(t.tokens.len())),
+        f("native_string_table_logical_offset", int(table_at)),
+        f("native_string_table_physical_offset", int(physical(s, table_at))),
+        f("native_structure", text("ASMPRODUCT")),
+        f("native_table_candidates", tuple(move tables)),
+        f("native_unresolved_tokens", unused_nodes(p)),
+        f("resolved_definition_count", int(resolved)),
+        f("transform_status", text("native-only")),
+    ])
+    Assembly {
+        node: record("AssemblyData", [
+            f("attributes", move attributes),
+            f("definitions", tuple(move definitions)),
+            f("documents", tuple(move documents)),
+            f("instances", tuple(move instances)),
+            f("mate_entities", empty()),
+            f("mate_groups", empty()),
+            f("mates", empty()),
+            f("root_definition_id", text("catia:assembly:root")),
+        ]),
+        diagnostics: move notes,
+        caps,
+    }
+}
+
+/// Parses what Python's format probe checks, so a failure here means no reader takes the file.
+pub fn catia_probe(move data: Vec<u8>) -> kit.cfv.Archive fails { Stop } {
+    let a = kit.cfv.parse(move data)?
+    let manifests: u64 = 0
+    for s in a.outer.streams { if s.name == "KitInterchange" { manifests += 1 } }
+    for n in a.nested { for s in n.streams { if s.name == "KitInterchange" { manifests += 1 } } }
+    if manifests > 0 { fail kit.cfv.unported("a CATIA file with an embedded Kit document") }
+    let _ = a.declarations()?
+    move a
+}
+
+fn CatiaReader.decode(mut r: CatiaReader, path: str, move data: Vec<u8>, stack: Vec<str>) -> Doc needs { std.sys.Fs } fails { Stop } {
+    r.document(path, catia_probe(move data)?, stack)?
+}
+
+/// Builds the neutral document. `stack` holds the products that are already open.
+pub fn CatiaReader.document(mut r: CatiaReader, path: str, a: kit.cfv.Archive, stack: Vec<str>) -> Doc needs { std.sys.Fs } fails { Stop } {
+    let decls = a.declarations()?
+    let parts = read_parts(a, decls)?
+    let product = is_product_document(a, decls, parts, path)?
+    let digest = std.crypto.sha256(a.data)
+    let sha256 = std.enc.hex_str(digest)
+    let doc = Doc {
+        assembly: none(), bodies: [], payloads: payloads(a, decls, parts, sha256, digest, product)?, caps: Caps {},
+        diagnostics: [], features: [], planes: [], metadata: container_metadata(a, decls, parts, product),
+        source: none(), sha256: sha256.clone(),
+    }
+    if product {
+        let Assembly { node, diagnostics, caps } = r.assembly(a, path, sha256, stack)?
+        doc.assembly = move node
+        doc.diagnostics = move diagnostics
+        doc.caps = caps
+    } else {
+        let PartData { metadata, planes, feature, body, diagnostic } = part_data(a, decls, parts)?
+        for field in move metadata { doc.metadata.push(move field) }
+        doc.caps = Caps { bodies: true, history: true, planes: !planes.is_empty() }
+        doc.planes = move planes
+        doc.features = [move feature]
+        doc.bodies = [move body]
+        doc.diagnostics = [move diagnostic]
+    }
+    for p in parts {
+        match p.kind {
+            .Cgm | .Topology | .BrepMode => { doc.caps.brep = true }
+            .Scene => { doc.caps.tessellation = true }
+            _ => {}
+        }
+    }
+    let release = kit.cfv.release(a.data)
+    doc.source = source_node(if release == "" { "CATIA V5" } else { release }, "V5_CFV2", "catia.v5", path, sha256)
+    doc.metadata = sorted(std.mem.take(mut doc.metadata))
+    let semantic = doc_digest(doc)
+    doc.metadata.push(f("catia.roundtrip_sha256", text(semantic)))
+    doc.metadata = sorted(std.mem.take(mut doc.metadata))
+    move doc
+}

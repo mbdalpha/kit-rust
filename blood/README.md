@@ -5,7 +5,10 @@ A port of Kit's command line to [Blood](https://github.com/anomalyco/blood) 0.0.
 | Command | State |
 |---|---|
 | `formats`, `--help`, `--version`, argument errors | Matches Python byte for byte in `tools/BloodParity/CompareCli.py` |
-| `decode`, `convert`, `compare`, `prepare-fusion`, `publish-fusion`, `research`, `run` | Not ported. They exit with code 70 |
+| `decode` of CATIA V5 files, with `--from` and `--partial` | Matches Python byte for byte in `tools/BloodParity/CompareDecode.py` |
+| `decode` of other formats and with other options, `convert`, `compare`, `prepare-fusion`, `publish-fusion`, `research`, `run` | Not ported. They exit with code 70 |
+
+Where Python Kit stops with a traceback, the port exits with code 70 and says what it does not cover. It does the same for component folders with non-ASCII file names.
 
 Known difference: Python wraps help text to the terminal width and colours it on a terminal. The port always prints the plain 80-column text.
 
@@ -13,6 +16,7 @@ Known difference: Python wraps help text to the terminal width and colours it on
 cd blood
 blood check && blood test && blood build -o kit
 python ../tools/BloodParity/CompareCli.py PYTHON_KIT ./kit
+python ../tools/BloodParity/CompareDecode.py PYTHON_KIT ./kit ../re/catia/examples
 python ../tools/BloodParity/BenchCli.py PYTHON_KIT ./kit -- formats --json
 ```
 

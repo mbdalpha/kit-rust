@@ -1,0 +1,410 @@
+namespace kit.cfv
+
+const MAGIC: [u8; 8] = [86, 53, 95, 67, 70, 86, 50, 0]
+const FOLDER_MAGIC: [u8; 16] = [67, 65, 84, 73, 65, 95, 86, 53, 32, 67, 66, 48, 48, 48, 49, 0]
+const FOLDER_END: [u8; 7] = [67, 66, 95, 95, 69, 78, 68]
+const MAX_SYMBOLS: u64 = 65536
+const MAX_SYMBOL_BYTES: u64 = 16777216
+
+@derive(Copy)
+pub struct Extent { physical: u64, length: u64, logical: u64, flags: u64 }
+
+pub struct Stream {
+    name: str
+    length: u64
+    descriptor: u64
+    extents: Vec<Extent>
+    /// The stream's bytes when its extents are not adjacent in the file.
+    joined: Option<Vec<u8>>
+}
+
+pub struct Folder { base: u64, offset: u64, length: u64, streams: Vec<Stream> }
+
+pub struct Archive { data: Vec<u8>, outer: Folder, nested: Vec<Folder> }
+
+pub struct Decl { ordinal: u64, class_name: str, base_class: str, stream: str }
+
+pub struct Symbol { at: u64, value: str }
+
+pub struct Graph { version: str, table: u64, symbols_at: u64, symbols: Vec<Symbol> }
+
+pub fn refused(message: str) -> kit.doc.Stop { kit.doc.Stop.Refused { message: message.clone() } }
+pub fn unported(why: str) -> kit.doc.Stop { kit.doc.Stop.Unported { why: why.clone() } }
+
+pub fn has_magic(d: [u8]) -> bool { std.bytes.starts_with(d, MAGIC) }
+
+fn be32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_be(d, at).to_u64() }
+
+pub fn le32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+fn ascii(d: [u8]) -> str { std.bytes.to_str(d) ?? "" }
+
+pub fn find(d: [u8], needle: [u8]) -> Option<u64> {
+    let at = std.bytes.find(d, 0, d.len(), needle)
+    if at >= d.len() { .None } else { .Some(at) }
+}
+
+fn read_extents(d: [u8], folder: [u8], base: u64, count_at: u64, count: u64) -> Option<Vec<Extent>> {
+    let logical: u64 = 0
+    let extents: Vec<Extent> = []
+    for i in 0..count {
+        let at = count_at + 4 + 20 * i
+        let e = Extent { physical: be32(folder, at), length: be32(folder, at + 4), logical: be32(folder, at + 12), flags: be32(folder, at + 16) }
+        if e.length == 0 || e.length != be32(folder, at + 8) || e.logical != logical { return .None }
+        if base + e.physical + e.length > d.len() { return .None }
+        logical += e.length
+        extents.push(e)
+    }
+    .Some(move extents)
+}
+
+fn extents_length(extents: Vec<Extent>) -> u64 {
+    let total: u64 = 0
+    for e in extents { total += e.length }
+    total
+}
+
+fn sequential_name(folder: [u8], at: u64) -> Option<str> {
+    let name = std.bytes.Bytes.new()
+    let i: u64 = at + 16
+    while i < at + 80 {
+        let low = folder[i]
+        let high = folder[i + 1]
+        if low == 0 && high == 0 { break }
+        if high != 0 || low < 32 || low > 126 { return .None }
+        name.push_byte(low)
+        i += 2
+    }
+    if name.len() < 3 { return .None }
+    .Some(ascii(name))
+}
+
+fn sequential_streams(d: [u8], folder: [u8], base: u64, offset: u64, marker: u64) -> Option<Vec<Stream>> {
+    let cursor: u64 = 16
+    let streams: Vec<Stream> = []
+    while cursor < marker {
+        if cursor + 84 > folder.len() { return .None }
+        let count = be32(folder, cursor + 80)
+        if count < 1 || count > 64 { return .None }
+        let end = cursor + 84 + 20 * count
+        if end > marker { return .None }
+        let length = be32(folder, cursor + 12)
+        if read_extents(d, folder, base, cursor + 80, count) is .Some(extents) {
+            if extents_length(extents) != length { return .None }
+            if sequential_name(folder, cursor) is .Some(name) {
+                streams.push(Stream { name: move name, length, descriptor: offset + cursor, extents: move extents, joined: .None })
+            } else { return .None }
+        } else { return .None }
+        cursor = end
+    }
+    if cursor != marker || streams.is_empty() { return .None }
+    .Some(move streams)
+}
+
+fn descriptor_name(folder: [u8], offset: u64) -> str {
+    let cursor: u64 = if offset > 40 { offset - 40 } else { 0 }
+    let end = std.num.min(folder.len(), offset + 80)
+    let best = std.bytes.Bytes.new()
+    while cursor + 1 < end {
+        let run = std.bytes.Bytes.new()
+        let at = cursor
+        while at + 1 < end && folder[at] >= 32 && folder[at] <= 126 && folder[at + 1] == 0 {
+            run.push_byte(folder[at])
+            at += 2
+        }
+        if run.len() > best.len() { best = move run }
+        cursor = if at > cursor { at } else { cursor + 1 }
+    }
+    ascii(best)
+}
+
+fn scanned_streams(d: [u8], folder: [u8], base: u64, offset: u64) -> Vec<Stream> {
+    let streams: Vec<Stream> = []
+    if folder.len() < 84 { return move streams }
+    for count_at in 80..folder.len() - 3 {
+        let count = be32(folder, count_at)
+        if count < 1 || count > 64 || count_at + 4 + 20 * count > folder.len() { continue }
+        let at = count_at - 80
+        let length = be32(folder, at + 12)
+        if read_extents(d, folder, base, count_at, count) is .Some(extents) {
+            if extents_length(extents) != length { continue }
+            let name = descriptor_name(folder, at)
+            if name.len() < 3 { continue }
+            streams.push(Stream { name: move name, length, descriptor: offset + at, extents: move extents, joined: .None })
+        }
+    }
+    move streams
+}
+
+fn check_extents(folder: Folder) fails { kit.doc.Stop } {
+    let ranges: Vec<(u64, u64)> = []
+    for s in folder.streams {
+        for e in s.extents {
+            let start = folder.base + e.physical
+            if start < folder.base + 16 || start + e.length > folder.offset {
+                fail refused("CFV2 extent is outside the payload region")
+            }
+            ranges.push((start, start + e.length))
+        }
+    }
+    ranges.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => a.0.cmp(b.0) })
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].1 { fail refused("CFV2 stream extents overlap") }
+    }
+}
+
+fn is_adjacent(extents: Vec<Extent>) -> bool {
+    for i in 1..extents.len() {
+        if extents[i].physical != extents[i - 1].physical + extents[i - 1].length { return false }
+    }
+    true
+}
+
+fn join_streams(d: [u8], mut folder: Folder) {
+    for i in 0..folder.streams.len() {
+        if is_adjacent(folder.streams[i].extents) { continue }
+        let joined: Vec<u8> = []
+        for e in folder.streams[i].extents {
+            let start = folder.base + e.physical
+            for b in d[start..start + e.length] { joined.push(b) }
+        }
+        folder.streams[i].joined = .Some(move joined)
+    }
+}
+
+fn parse_folder(d: [u8], base: u64, offset: u64, length: u64) -> Folder fails { kit.doc.Stop } {
+    if length < 23 { fail refused("CFV2 directory is too short") }
+    if offset + length > d.len() { fail refused("CFV2 directory exceeds the file") }
+    let raw: [u8] = d[offset..offset + length]
+    if !std.bytes.starts_with(raw, FOLDER_MAGIC) { fail refused("CFV2 directory magic is missing") }
+    let marker: u64 = std.bytes.rfind(raw, FOLDER_END) ?? raw.len()
+    if marker == raw.len() { fail refused("CFV2 directory end marker is missing") }
+    for b in raw[marker + 7..raw.len()] {
+        if b != 0 { fail refused("CFV2 directory end marker is missing") }
+    }
+    let streams: Vec<Stream> = sequential_streams(d, raw, base, offset, marker) ?? []
+    if streams.is_empty() { streams = scanned_streams(d, raw, base, offset) }
+    if streams.is_empty() { fail refused("CFV2 directory has no valid stream descriptors") }
+    let folder = Folder { base, offset, length, streams: move streams }
+    check_extents(folder)?
+    join_streams(d, mut folder)
+    move folder
+}
+
+fn parse_nested(d: [u8], outer: Folder) -> Vec<Folder> fails { kit.doc.Stop } {
+    let nested: Vec<Folder> = []
+    for s in outer.streams {
+        if !is_adjacent(s.extents) { continue }
+        let start = outer.base + s.extents[0].physical
+        let end = start + s.length
+        if !has_magic(d[start..d.len()]) { continue }
+        if start + 16 > end { fail refused("nested CFV2 header exceeds its owning stream") }
+        let at = start + be32(d, start + 8)
+        let length = be32(d, start + 12)
+        if at + length != end { fail refused("nested CFV2 container does not fill its owning stream") }
+        nested.push(parse_folder(d, start, at, length)?)
+    }
+    nested.sort_by({ (a: Folder, b: Folder) -> std.Ordering => a.base.cmp(b.base) })
+    move nested
+}
+
+fn parse_outer(d: [u8]) -> Folder fails { kit.doc.Stop } {
+    if d.len() < 16 || !has_magic(d) { fail refused("not a V5_CFV2 container") }
+    let offset = be32(d, 8)
+    let length = be32(d, 12)
+    if offset + length != d.len() { fail refused("outer CFV2 directory does not end at EOF") }
+    parse_folder(d, 0, offset, length)?
+}
+
+pub fn parse(move data: Vec<u8>) -> Archive fails { kit.doc.Stop } {
+    let outer = parse_outer(data)?
+    let nested = parse_nested(data, outer)?
+    Archive { data: move data, outer: move outer, nested: move nested }
+}
+
+pub fn Archive.bytes(a: Archive, s: Stream) -> [u8] from { a, s } {
+    if s.joined is .Some(joined) { return joined[0..] }
+    let start = s.extents[0].physical
+    a.data[start..start + s.length]
+}
+
+/// The longest stream with this name. Two equally long ones are an error, as in Python.
+pub fn Archive.stream(a: Archive, name: str) -> Option<u64> fails { kit.doc.Stop } {
+    let best: Option<u64> = .None
+    let tied = false
+    for i in 0..a.outer.streams.len() {
+        if a.outer.streams[i].name != name { continue }
+        if best is .Some(b) {
+            let top = a.outer.streams[b].length
+            let length = a.outer.streams[i].length
+            if length < top { continue }
+            tied = length == top
+        }
+        best = .Some(i)
+    }
+    if tied {
+        let shown = kit.pytext.repr_printable(name)
+        fail refused("ambiguous CFV2 stream ${shown}")
+    }
+    best
+}
+
+fn has_stream(a: Archive, name: str) -> bool {
+    for s in a.outer.streams { if s.name == name { return true } }
+    false
+}
+
+fn declared_names(d: [u8]) -> Option<Vec<str>> fails { kit.doc.Stop } {
+    let names: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..d.len() + 1 {
+        if i < d.len() && d[i] != 0 { continue }
+        if i > from {
+            for b in d[from..i] { if b > 127 { fail unported("a CATIA declaration with a non-ASCII class name") } }
+            names.push(ascii(d[from..i]))
+        }
+        from = i + 1
+    }
+    if names.len() != 2 { return .None }
+    .Some(move names)
+}
+
+pub fn Archive.declarations(a: Archive) -> Vec<Decl> fails { kit.doc.Stop } {
+    let found: Vec<Decl> = []
+    let data_at: u64 = a.stream("Data")? ?? a.outer.streams.len()
+    if data_at == a.outer.streams.len() { return move found }
+    let d = a.bytes(a.outer.streams[data_at])
+    let mark: [u8] = b"\x01\x00l\x00\x02\x00\x00\x00"
+    let terminal: [u8] = b"\x03\x00\xf7\x00\x03\x00\x00\x00"
+    let next: u64 = 16
+    while next < d.len() {
+        let at = std.bytes.find(d, next, d.len(), mark)
+        if at >= d.len() || at - 16 + 63 >= d.len() { break }
+        next = at + 1
+        let start = at - 16
+        if le32(d, start + 8) != 196609 || le32(d, start + 32) != 545325058 { continue }
+        let text_at = start + 40
+        let limit = std.num.min(d.len(), text_at + 192)
+        if text_at >= limit { continue }
+        let end = std.bytes.find(d, text_at, limit, terminal)
+        if end >= limit { continue }
+        if declared_names(d[text_at..end])? is .Some(names) {
+            let id = end + 8
+            if id + 16 > d.len() { continue }
+            let canonical = std.bytes.Bytes.new()
+            canonical.push_hex(be32(d, id + 4), 1, .Lower)
+            canonical.push_byte(95)
+            canonical.push_hex(be32(d, id + 8), 8, .Lower)
+            canonical.push_byte(95)
+            canonical.push_hex(be32(d, id + 12), 1, .Lower)
+            let stream = ascii(canonical)
+            if !has_stream(a, stream) { stream = "_${stream}" }
+            if !has_stream(a, stream) { continue }
+            for prior in found {
+                if prior.stream == stream { fail refused("CFV2 declarations select duplicate streams") }
+            }
+            found.push(Decl { ordinal: le32(d, start + 12), class_name: names[0].clone(), base_class: names[1].clone(), stream: move stream })
+        }
+    }
+    move found
+}
+
+fn digits_end(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && d[at] >= 48 && d[at] <= 57 { at += 1 }
+    at
+}
+
+fn tagged_end(d: [u8], from: u64, a: u8, b: u8) -> u64 {
+    if from + 2 > d.len() || d[from] != a || d[from + 1] != b { return from }
+    let end = digits_end(d, from + 2)
+    if end == from + 2 { from } else { end }
+}
+
+/// The first match of V5R\d+(?:SP\d+)?(?:HF\d+)?, or an empty string.
+pub fn release(d: [u8]) -> str {
+    let from: u64 = 0
+    while from < d.len() {
+        let at = std.bytes.find(d, from, d.len(), b"V5R")
+        if at >= d.len() { return "" }
+        let end = digits_end(d, at + 3)
+        if end > at + 3 {
+            end = tagged_end(d, end, 83, 80)
+            end = tagged_end(d, end, 72, 70)
+            return ascii(d[at..end])
+        }
+        from = at + 1
+    }
+    ""
+}
+
+/// The number of symbols when a table starting here ends exactly at the end of the stream.
+fn count_symbols(d: [u8], from: u64) -> u64 {
+    let cursor = from
+    let count: u64 = 0
+    let size: u64 = 0
+    while cursor < d.len() {
+        let stored = d[cursor].to_u64()
+        if stored == 0 || cursor + stored > d.len() { return 0 }
+        count += 1
+        size += stored - 1
+        if count > MAX_SYMBOLS || size > MAX_SYMBOL_BYTES { return 0 }
+        for b in d[cursor + 1..cursor + stored] { if b < 32 || b > 126 { return 0 } }
+        cursor += stored
+    }
+    count
+}
+
+/// Parses an OSMX stream. Python treats every malformed one as auxiliary data, so None is enough.
+pub fn parse_graph(d: [u8]) -> Option<Graph> {
+    if d.len() < 104 || !std.bytes.starts_with(d, b"OSMX") { return .None }
+    let table = le32(d, 100)
+    if table < 104 || table + 8 > d.len() || d[table] != 124 || d[table + 1] != 2 { return .None }
+    if le32(d, table + 2) != d.len() - table { return .None }
+    let symbols_at: u64 = 0
+    let count: u64 = 0
+    for from in table + 6..std.num.min(table + 16, d.len()) {
+        let n = count_symbols(d, from)
+        if n == 0 { continue }
+        if count != 0 { return .None }
+        symbols_at = from
+        count = n
+    }
+    if count == 0 { return .None }
+    let symbols: Vec<Symbol> = Vec.with_capacity(count)
+    let cursor = symbols_at
+    while cursor < d.len() {
+        let end = cursor + d[cursor].to_u64()
+        symbols.push(Symbol { at: cursor + 1, value: ascii(d[cursor + 1..end]) })
+        cursor = end
+    }
+    .Some(Graph { version: release(d[0..table]), table, symbols_at, symbols: move symbols })
+}
+
+pub fn Graph.index(g: Graph, value: str) -> Option<u64> {
+    for i in 0..g.symbols.len() { if g.symbols[i].value == value { return .Some(i) } }
+    .None
+}
+
+pub fn Graph.after(g: Graph, value: str) -> Option<u64> {
+    if g.index(value) is .Some(i) { if i + 1 < g.symbols.len() { return .Some(i + 1) } }
+    .None
+}
+
+/// Whether the payload is itself a CFV2 archive that holds a tessellated scene.
+pub fn is_scene(d: [u8]) -> bool {
+    if !has_magic(d) { return false }
+    try {
+        let outer = parse_outer(d)?
+        let _ = parse_nested(d, outer)?
+        let scene = false
+        let surfaces = false
+        for s in outer.streams {
+            if s.name == "SceneGraph" { scene = true }
+            if s.name == "SurfacicReps" { surfaces = true }
+        }
+        scene && surfaces
+    } catch { _ => false }
+}

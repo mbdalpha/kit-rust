@@ -1,0 +1,216 @@
+namespace kit.product
+
+pub struct Token { value: str, at: u64, length: u64, encoding: str }
+
+/// Token indexes of one component occurrence and its definition.
+pub struct Occurrence { definition: u64, instance: u64, number: str }
+
+pub struct Table { stream: u64, tokens: Vec<Token> }
+
+pub struct Product {
+    /// Every product table, the one that supplies the assembly first.
+    tables: Vec<Table>
+    occurrences: Vec<Occurrence>
+    /// Tokens after the header that no occurrence uses.
+    unused: Vec<u64>
+}
+
+struct Numbered { key: str, number: str }
+
+struct Scan {
+    occurrences: Vec<Occurrence>
+    used: Vec<bool>
+    pending: Option<u64>
+    current: Option<u64>
+    by_key: std.Map<str, u64>
+}
+
+pub fn Product.root_name(p: Product) -> str { p.tables[0].tokens[1].value.clone() }
+
+fn utf16(d: [u8], big: bool) -> Option<str> {
+    if d.len() % 2 != 0 { return .None }
+    let units: Vec<u16> = Vec.with_capacity(d.len() / 2)
+    let i: u64 = 0
+    while i < d.len() {
+        let a = d[i].to_u16()
+        let b = d[i + 1].to_u16()
+        units.push(if big { (a << 8) | b } else { (b << 8) | a })
+        i += 2
+    }
+    try { .Some(std.utf16.utf16_to_utf8_strict(units)?) } catch { _ => .None }
+}
+
+fn latin1(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in d { let _ = out.push_scalar(b.to_u32()) }
+    out.to_str() ?? ""
+}
+
+fn zeroes(d: [u8], from: u64) -> u64 {
+    let count: u64 = 0
+    let i = from
+    while i < d.len() {
+        if d[i] == 0 { count += 1 }
+        i += 2
+    }
+    count
+}
+
+fn token(d: [u8], at: u64) -> Token {
+    let length = d.len()
+    if length >= 2 && ((d[0] == 255 && d[1] == 254) || (d[0] == 254 && d[1] == 255)) {
+        if utf16(d[2..length], d[0] == 254) is .Some(value) { return Token { value: move value, at, length, encoding: "utf-16" } }
+    }
+    if length >= 2 && length % 2 == 0 {
+        if zeroes(d, 1) * 4 >= length {
+            if utf16(d, false) is .Some(value) { return Token { value: move value, at, length, encoding: "utf-16le" } }
+        }
+        if zeroes(d, 0) * 4 >= length {
+            if utf16(d, true) is .Some(value) { return Token { value: move value, at, length, encoding: "utf-16be" } }
+        }
+    }
+    let plain: Option<str> = try { .Some(std.bytes.to_str(d)?) } catch { _ => .None }
+    if plain is .Some(value) { return Token { value: move value, at, length, encoding: "utf-8" } }
+    Token { value: latin1(d), at, length, encoding: "latin-1" }
+}
+
+fn tokens(d: [u8]) -> Vec<Token> {
+    let found: Vec<Token> = []
+    let marker: u64 = kit.cfv.find(d, b"ASMPRODUCT") ?? 0
+    if marker < 1 || d[marker - 1] != 11 { return move found }
+    let cursor = marker - 1
+    while cursor < d.len() {
+        let stored = d[cursor].to_u64()
+        if stored < 2 || cursor + stored > d.len() { break }
+        found.push(token(d[cursor + 1..cursor + stored], cursor + 1))
+        cursor += stored
+    }
+    move found
+}
+
+fn is_decimal(s: str) -> bool fails { kit.doc.Stop } {
+    let d: [u8] = s
+    if d.len() == 0 { return false }
+    let foreign = false
+    for b in d {
+        if b > 127 { foreign = true }
+        else if b < 48 || b > 57 { return false }
+    }
+    if foreign { fail kit.cfv.unported("a CATIA component number with non-ASCII digits") }
+    true
+}
+
+fn numbered(s: str) -> Option<Numbered> fails { kit.doc.Stop } {
+    let d: [u8] = s
+    let dot: u64 = std.bytes.rfind(d, b".") ?? 0
+    if dot == 0 { return .None }
+    let number = s[dot + 1..s.len()].clone()
+    if !is_decimal(number)? { return .None }
+    let from: u64 = if s.starts_with("I_") && dot >= 2 { 2 } else { 0 }
+    .Some(Numbered { key: s[from..dot].clone(), number: move number })
+}
+
+fn Scan.add(mut s: Scan, definition: u64, instance: u64, number: str) {
+    s.occurrences.push(Occurrence { definition, instance, number: number.clone() })
+    s.used[definition] = true
+    s.used[instance] = true
+}
+
+fn index_from(t: Vec<Token>, from: u64, to: u64, value: str) -> u64 {
+    for i in from..to { if t[i].value == value { return i } }
+    to
+}
+
+fn Scan.first(mut s: Scan, t: Vec<Token>, start: u64, terminal: u64) -> u64 fails { kit.doc.Stop } {
+    if start + 1 >= terminal { return start }
+    let marker = index_from(t, start + 1, terminal, "_InstanceName")
+    if marker + 1 >= terminal { return start }
+    s.current = .Some(start)
+    if numbered(t[marker + 1].value)? is .Some(n) {
+        s.add(start, marker + 1, n.number)
+        let _ = s.by_key.put(n.key.clone(), start)
+    } else { s.add(start, marker + 1, "") }
+    if marker + 2 >= terminal { return marker + 2 }
+    let shape = index_from(t, marker + 2, terminal, "Shape 1")
+    if shape == terminal { marker + 2 } else { shape + 1 }
+}
+
+fn Scan.pool(mut s: Scan, t: Vec<Token>, from: u64, terminal: u64) fails { kit.doc.Stop } {
+    let i = from
+    while i < terminal {
+        let at = i
+        i += 1
+        if s.used[at] { continue }
+        if numbered(t[at].value)? is .Some(n) {
+            if s.pending is .Some(p) {
+                s.current = .Some(p)
+                let _ = s.by_key.put(n.key.clone(), p)
+                s.pending = .None
+            } else if s.by_key.contains_str(n.key) {
+                s.current = .Some(s.by_key.get_str(n.key) ?? 0)
+            }
+            if s.current is .Some(c) { s.add(c, at, n.number) }
+            continue
+        }
+        if t[at].value == "_InstanceName" {
+            if s.pending is .Some(p) {
+                if at + 1 >= terminal { continue }
+                if numbered(t[at + 1].value)? is .Some(n) {
+                    s.add(p, at + 1, n.number)
+                    let _ = s.by_key.put(n.key.clone(), p)
+                } else { s.add(p, at + 1, "") }
+                s.current = .Some(p)
+                s.pending = .None
+                continue
+            }
+        }
+        s.pending = .Some(at)
+    }
+}
+
+fn is_before(a: kit.cfv.Archive, x: Table, y: Table) -> std.Ordering {
+    let left = a.outer.streams[x.stream].name
+    let right = a.outer.streams[y.stream].name
+    let by_data = (left != "Data").cmp(right != "Data")
+    if by_data != .Equal { return by_data }
+    let by_size = y.tokens.len().cmp(x.tokens.len())
+    if by_size != .Equal { return by_size }
+    lower(left).cmp(lower(right))
+}
+
+pub fn lower(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    for b in d { out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+/// Reads the product tables of an archive. The error text matches Python.
+pub fn read(a: kit.cfv.Archive) -> Product fails { kit.doc.Stop } {
+    let tables: Vec<Table> = []
+    for i in 0..a.outer.streams.len() {
+        let found = tokens(a.bytes(a.outer.streams[i]))
+        if !found.is_empty() { tables.push(Table { stream: i, tokens: move found }) }
+    }
+    if tables.is_empty() { fail kit.cfv.refused("CATIA product has no ASMPRODUCT table") }
+    tables.sort_by({ (x: Table, y: Table) -> std.Ordering => is_before(a, x, y) })
+    let count = tables[0].tokens.len()
+    if count < 2 { fail kit.cfv.refused("CATIA ASMPRODUCT table has no product name") }
+    let reps = index_from(tables[0].tokens, 0, count, "_Reps")
+    if reps == count { fail kit.cfv.refused("CATIA ASMPRODUCT table has no _Reps boundary") }
+    let start = reps + 1
+    let terminal = index_from(tables[0].tokens, start, count, "IsRoot")
+    let used: Vec<bool> = []
+    for _ in 0..count { used.push(false) }
+    let s = Scan { occurrences: [], used: move used, pending: .None, current: .None, by_key: std.Map.new() }
+    let pool = s.first(tables[0].tokens, start, terminal)?
+    s.pool(tables[0].tokens, pool, terminal)?
+    if terminal >= start + 3 && !s.used[terminal - 2] && !s.used[terminal - 1] {
+        let number = tables[0].tokens[terminal - 3].value.clone()
+        if is_decimal(number)? { s.add(terminal - 2, terminal - 1, number) }
+    }
+    let unused: Vec<u64> = []
+    for i in start..count { if !s.used[i] { unused.push(i) } }
+    let Scan { occurrences, .. } = move s
+    Product { tables: move tables, occurrences: move occurrences, unused: move unused }
+}

@@ -24,9 +24,11 @@ fn refused(text: str, code: u8) -> Reply {
     Reply { out: std.bytes.Bytes.new(), err, code }
 }
 
-fn value_error(message: str) -> Reply {
+fn value_error(message: str) -> Reply { failure("ValueError", message) }
+
+fn failure(kind: str, message: str) -> Reply {
     let err = std.bytes.Bytes.new()
-    err.push_str("{\"error\": \"ValueError\", \"message\": ")
+    err.push_str("{\"error\": \"${kind}\", \"message\": ")
     kit.pytext.push_json(mut err, message)
     err.push_str("}\n")
     Reply { out: std.bytes.Bytes.new(), err, code: 1 }
@@ -97,6 +99,111 @@ fn run_formats(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply {
     Reply { out, err: std.bytes.Bytes.new(), code: 0 }
 }
 
+fn not_ported(what: str) -> Reply { refused("kit: ${what} is not ported to Blood yet\n", EXIT_NOT_PORTED) }
+
+fn stopped(move stop: kit.doc.Stop) -> Reply {
+    match move stop {
+        .Refused { message } => failure("CfvTwoFormat", message),
+        .Unported { why } => not_ported("decoding ${why}"),
+    }
+}
+
+fn has(d: [u8], needle: [u8]) -> bool { kit.cfv.find(d, needle).is_some() }
+
+/// Whether a reader other than CATIA might also claim these bytes.
+fn is_contested(path: str, d: [u8]) -> bool {
+    let head = d[0..std.num.min(d.len(), 4096)]
+    let tail = d[if d.len() > 65557 { d.len() - 65557 } else { 0 }..d.len()]
+    has(tail, b"PK\x05\x06") || (has(head, b"\"$type\"") && has(head, b"\"CadDocument\""))
+        || kit.product.lower(path).ends_with(".json")
+}
+
+fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { std.sys.Fs } {
+    if given.starts_with("~") { return not_ported("decoding a path that starts with ~") }
+    let missing = "Source must be an existing regular file"
+    let trimmed = given.clone()
+    while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("/.")) { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    if trimmed == "" { return value_error(missing) }
+    let path = std.sys.Fs.resolve(trimmed) catch { _ => return value_error(missing) }
+    let info = std.sys.Fs.stat(path) catch { _ => return value_error(missing) }
+    if info.kind != .File { return value_error(missing) }
+    if info.len > 268435456 {
+        return value_error("CLI source size exceeds the 256 MiB limit; use the SDK for larger inputs")
+    }
+    let explicit = format.is_some()
+    if format is .Some(name) {
+        if kit.pytext.fold_ascii_key(name) != "catia.v5" { return not_ported("decoding with --from ${name}") }
+    }
+    let data = std.sys.Fs.read(path) catch { _ => return not_ported("decoding an unreadable file") }
+    if !explicit {
+        if !kit.cfv.has_magic(data) { return not_ported("decoding formats other than CATIA V5") }
+        if is_contested(trimmed, data) { return not_ported("decoding a file that several readers may claim") }
+    }
+    let size = data.len()
+    try {
+        let archive = kit.doc.catia_probe(move data)?
+        let reader = kit.doc.CatiaReader.new()
+        try {
+            let doc = reader.document(path, archive, [])?
+            return Reply { out: kit.doc.decode_report(doc, partial, size * 3 + 262144), err: std.bytes.Bytes.new(), code: 0 }
+        } catch { stop => return stopped(move stop) }
+    } catch {
+        kit.doc.Stop.Refused { message } => {
+            if explicit { failure("CfvTwoFormat", message) }
+            else { failure("AdapterNotFoundError", "no reader recognizes the source") }
+        }
+        kit.doc.Stop.Unported { why } => not_ported("decoding ${why}"),
+    }
+}
+
+fn decode_error(message: str) -> Reply {
+    refused("${kit.help.decode_usage()}kit decode: error: ${message}\n", 2)
+}
+
+fn is_unported_option(arg: str) -> bool {
+    for name in ["--output", "--configuration", "--layer", "--stream", "--overwrite"] {
+        if arg == name || arg.starts_with("${name}=") { return true }
+    }
+    arg.starts_with("-o") || (arg.starts_with("-h") && arg.len() > 2)
+}
+
+fn run_decode(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply needs { std.sys.Fs } {
+    let source: Option<str> = .None
+    let format: Option<str> = .None
+    let partial = false
+    let literal = false
+    let i = from
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let dashed = !literal && arg.len() > 1 && arg.byte(0) == 45 && !is_negative_number(arg)
+        if !literal && arg == "--" { literal = true }
+        else if dashed && is_unported_option(arg) { return not_ported("decode with ${arg}") }
+        else if dashed && arg.starts_with("--from=") { format = .Some(arg[7..arg.len()].clone()) }
+        else if dashed && arg.starts_with("--partial=") {
+            let given = kit.pytext.repr_printable(arg[10..arg.len()])
+            return decode_error("argument --partial: ignored explicit argument ${given}")
+        }
+        else if dashed && !arg.contains(" ") {
+            if arg == "-h" || arg == "--help" { return printed(kit.help.decode()) }
+            if arg == "--partial" { partial = true }
+            else if arg == "--from" {
+                if i >= args.len() || args[i] == "--" || is_option(args[i]) { return decode_error("argument --from: expected one argument") }
+                format = .Some(args[i].clone())
+                i += 1
+            }
+            else { extras.push(move arg) }
+        }
+        else if source.is_none() { source = .Some(move arg) }
+        else { extras.push(move arg) }
+    }
+    if source is .Some(path) {
+        if !extras.is_empty() { return unrecognized(extras) }
+        return decode_file(path, if format is .Some(name) { if name == "" { .None } else { .Some(name.clone()) } } else { .None }, partial)
+    }
+    decode_error("the following arguments are required: SOURCE")
+}
+
 fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
     let args: Vec<str> = []
     for raw in std.os.args_bytes() {
@@ -109,7 +216,7 @@ fn unacceptable() -> Reply {
     value_error("Arguments must contain at most 4096 characters and no control characters")
 }
 
-fn reply(args: Vec<str>) -> Reply {
+fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs } {
     for arg in args {
         if !is_acceptable(arg) { return unacceptable() }
     }
@@ -125,9 +232,8 @@ fn reply(args: Vec<str>) -> Reply {
         if !literal && arg == "--version" { return printed("0.1.0\n") }
         if !literal && is_option(arg) { extras.push(arg.to_owned()) }
         else if arg == "formats" { return run_formats(args, i + 1, move extras) }
-        else if is_command(arg) {
-            return refused("kit: ${arg} is not ported to Blood yet\n", EXIT_NOT_PORTED)
-        }
+        else if arg == "decode" { return run_decode(args, i + 1, move extras) }
+        else if is_command(arg) { return not_ported(arg) }
         else {
             let given = kit.pytext.repr_printable(arg)
             return refused("${usage()}kit: error: argument Command: invalid choice: ${given} (choose from 'formats', 'convert', 'decode', 'compare', 'prepare-fusion', 'publish-fusion', 'research', 'run')\n", 2)

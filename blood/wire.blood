@@ -1,0 +1,330 @@
+namespace kit.doc
+
+/// A failure Python Kit also reports, or an input this port does not cover yet.
+pub enum Stop { Refused { message: str }, Unported { why: str } }
+
+pub struct Field { key: str, value: Node }
+
+pub enum Node {
+    Null,
+    Bool { value: bool },
+    Int { value: u64 },
+    Raw { value: str },
+    Text { value: str },
+    Enum { name: str, value: str },
+    Blob { value: Vec<u8> },
+    Tuple { value: Vec<Node> },
+    Dict { value: Vec<Field> },
+    Doc { value: Box<Doc> },
+}
+
+/// One CadDocument. The digest form blanks the source, drops payload data and wrapper metadata.
+pub struct Doc {
+    assembly: Node
+    bodies: Vec<Node>
+    payloads: Vec<Node>
+    caps: Caps
+    diagnostics: Vec<Node>
+    features: Vec<Node>
+    planes: Vec<Node>
+    metadata: Vec<Field>
+    source: Node
+    sha256: str
+}
+
+@derive(Copy)
+pub struct Caps {
+    assemblies: bool = false
+    bodies: bool = false
+    brep: bool = false
+    component_documents: bool = false
+    history: bool = false
+    planes: bool = false
+    tessellation: bool = false
+}
+
+pub fn Caps.with(a: Caps, b: Caps) -> Caps {
+    Caps {
+        assemblies: a.assemblies || b.assemblies,
+        bodies: a.bodies || b.bodies,
+        brep: a.brep || b.brep,
+        component_documents: a.component_documents || b.component_documents,
+        history: a.history || b.history,
+        planes: a.planes || b.planes,
+        tessellation: a.tessellation || b.tessellation,
+    }
+}
+
+pub fn text(s: str) -> Node { Node.Text(s.clone()) }
+pub fn int(n: u64) -> Node { Node.Int(n) }
+pub fn yes(b: bool) -> Node { Node.Bool(b) }
+pub fn none() -> Node { Node.Null }
+pub fn real(s: str) -> Node { Node.Raw(s.clone()) }
+pub fn choice(name: str, value: str) -> Node { Node.Enum { name: name.clone(), value: value.clone() } }
+pub fn tuple(move items: Vec<Node>) -> Node { Node.Tuple(move items) }
+pub fn empty() -> Node { Node.Tuple([]) }
+pub fn f(key: str, move value: Node) -> Field { Field { key: key.clone(), value: move value } }
+
+pub fn sorted(move fields: Vec<Field>) -> Vec<Field> {
+    fields.sort_by({ (a: Field, b: Field) -> std.Ordering => a.key.cmp(b.key) })
+    move fields
+}
+
+pub fn dict(move fields: Vec<Field>) -> Node { Node.Dict(sorted(move fields)) }
+
+pub fn record(kind: str, move fields: Vec<Field>) -> Node {
+    fields.push(f("$$type", text(kind)))
+    dict(move fields)
+}
+
+pub fn is_wrapper_key(key: str) -> bool {
+    match key {
+        "catia.container_classes" | "catia.container_compatibility" | "catia.document_type"
+        | "catia.embedded_source_application_version" | "catia.embedded_source_attributes"
+        | "catia.embedded_source_container_version" | "catia.embedded_source_format_id"
+        | "catia.embedded_source_path" | "catia.embedded_source_sha256"
+        | "catia.nested_directory_count" | "catia.outer_directory_length"
+        | "catia.outer_directory_offset" | "catia.outer_streams" | "catia.roundtrip_sha256"
+        | "kit.wrapper_metadata_keys" => true,
+        _ => false,
+    }
+}
+
+struct Pen { out: std.bytes.Bytes, digest: bool }
+
+fn Pen.line(mut p: Pen, depth: u64) {
+    p.out.push_byte(10)
+    let left = depth * 2
+    while left >= 16 {
+        p.out.push_str("                ")
+        left -= 16
+    }
+    while left > 0 {
+        p.out.push_byte(32)
+        left -= 1
+    }
+}
+
+fn Pen.open(mut p: Pen, mark: u8, depth: u64) {
+    p.out.push_byte(mark)
+    if !p.digest { p.line(depth + 1) }
+}
+
+fn Pen.next(mut p: Pen, depth: u64) {
+    if p.digest { p.out.push_str(", ") } else {
+        p.out.push_byte(44)
+        p.line(depth + 1)
+    }
+}
+
+fn Pen.close(mut p: Pen, mark: u8, depth: u64) {
+    if !p.digest { p.line(depth) }
+    p.out.push_byte(mark)
+}
+
+fn Pen.key(mut p: Pen, key: str) {
+    p.out.push_byte(34)
+    p.out.push_str(key)
+    p.out.push_str("\": ")
+}
+
+fn Pen.string(mut p: Pen, s: str) {
+    if p.digest { kit.pytext.push_json_unicode(mut p.out, s) } else { kit.pytext.push_json(mut p.out, s) }
+}
+
+fn Pen.list(mut p: Pen, items: [Node], depth: u64) {
+    if items.len() == 0 {
+        p.out.push_str("[]")
+        return
+    }
+    p.open(91, depth)
+    for i in 0..items.len() {
+        if i > 0 { p.next(depth) }
+        p.node(items[i], depth + 1)
+    }
+    p.close(93, depth)
+}
+
+fn Pen.tuple(mut p: Pen, items: [Node], depth: u64) {
+    p.open(123, depth)
+    p.key("$$tuple")
+    p.list(items, depth + 1)
+    p.close(125, depth)
+}
+
+fn Pen.dict(mut p: Pen, fields: [Field], depth: u64, skip_wrappers: bool) {
+    let written: u64 = 0
+    for field in fields {
+        if skip_wrappers && is_wrapper_key(field.key) { continue }
+        if written == 0 { p.open(123, depth) } else { p.next(depth) }
+        p.string(field.key)
+        p.out.push_str(": ")
+        p.node(field.value, depth + 1)
+        written += 1
+    }
+    if written == 0 { p.out.push_str("{}") } else { p.close(125, depth) }
+}
+
+fn Pen.node(mut p: Pen, node: Node, depth: u64) {
+    match node {
+        .Null => p.out.push_str("null"),
+        .Bool(b) => p.out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => p.out.push_u64(n),
+        .Raw(s) => p.out.push_str(s),
+        .Text(s) => p.string(s),
+        .Enum { name, value } => {
+            p.open(123, depth)
+            p.key("$$enum")
+            p.string(name)
+            p.next(depth)
+            p.key("value")
+            p.string(value)
+            p.close(125, depth)
+        }
+        .Blob(data) => {
+            if p.digest { p.out.push_str("null") } else {
+                p.open(123, depth)
+                p.key("$$bytes")
+                p.out.push_byte(34)
+                push_base64(mut p.out, data)
+                p.out.push_byte(34)
+                p.close(125, depth)
+            }
+        }
+        .Tuple(items) => p.tuple(items, depth),
+        .Dict(fields) => p.dict(fields, depth, false),
+        .Doc(doc) => p.doc(doc.view_of()[0], depth),
+    }
+}
+
+fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    let at = out.len()
+    let size = std.enc.base64_encoded_len(data.len(), .Standard)
+    out.resize(at + size, 0)
+    let _ = std.enc.base64_encode_into(data, .Standard, mut out.slice_mut(at, at + size))
+}
+
+fn capability_names(caps: Caps) -> Vec<Node> {
+    let all: [(str, bool); 13] = [
+        ("assemblies", caps.assemblies),
+        ("body_structure", caps.bodies),
+        ("brep", caps.brep),
+        ("component_documents", caps.component_documents),
+        ("configurations", true),
+        ("external_references", caps.assemblies),
+        ("native_payloads", true),
+        ("parametric_history", caps.history),
+        ("provenance", true),
+        ("roundtrip_metadata", true),
+        ("support_planes", caps.planes),
+        ("tessellation", caps.tessellation),
+        ("", false),
+    ]
+    let names: Vec<Node> = []
+    for item in all { if item.1 { names.push(choice("Capability", item.0)) } }
+    move names
+}
+
+fn blank_source() -> Node {
+    source_node("", "", "", "", "")
+}
+
+pub fn source_node(application: str, container: str, format: str, path: str, sha256: str) -> Node {
+    record("CadSource", [
+        f("application_version", text(application)),
+        f("attributes", dict([])),
+        f("container_version", text(container)),
+        f("format_id", text(format)),
+        f("path", text(path)),
+        f("sha256", text(sha256)),
+    ])
+}
+
+fn default_configuration() -> Node {
+    record("Configuration", [
+        f("active", yes(true)),
+        f("attributes", dict([])),
+        f("id", text("catia:default")),
+        f("name", text("Default")),
+        f("overrides", empty()),
+        f("parent_id", none()),
+        f("suppressed_feature_ids", empty()),
+    ])
+}
+
+fn Pen.member(mut p: Pen, key: str, depth: u64) {
+    p.next(depth)
+    p.key(key)
+}
+
+fn Pen.doc(mut p: Pen, doc: Doc, depth: u64) {
+    let inner = depth + 1
+    let nothing: Vec<Node> = []
+    p.open(123, depth)
+    p.key("$$type")
+    p.string("CadDocument")
+    p.member("assembly", depth)
+    p.node(doc.assembly, inner)
+    p.member("bodies", depth)
+    p.tuple(doc.bodies, inner)
+    p.member("brep", depth)
+    p.out.push_str("null")
+    p.member("brep_payloads", depth)
+    // The first payload is always the native document, which the digest leaves out.
+    p.tuple(if p.digest { doc.payloads[1..] } else { doc.payloads[0..] }, inner)
+    p.member("capabilities", depth)
+    p.open(123, inner)
+    p.key("$$frozenset")
+    p.list(capability_names(doc.caps), inner + 1)
+    p.close(125, inner)
+    p.member("configurations", depth)
+    p.tuple([default_configuration()], inner)
+    p.member("diagnostics", depth)
+    p.tuple(doc.diagnostics, inner)
+    p.member("feature_timeline", depth)
+    p.tuple(doc.features, inner)
+    p.member("materials", depth)
+    p.tuple(nothing, inner)
+    p.member("meshes", depth)
+    p.tuple(nothing, inner)
+    p.member("metadata", depth)
+    p.dict(doc.metadata, inner, p.digest)
+    p.member("parameters", depth)
+    p.tuple(nothing, inner)
+    p.member("schema_version", depth)
+    p.string("1.0")
+    p.member("selections", depth)
+    p.tuple(nothing, inner)
+    p.member("sketches", depth)
+    p.tuple(nothing, inner)
+    p.member("source", depth)
+    if p.digest { p.node(blank_source(), inner) } else { p.node(doc.source, inner) }
+    p.member("support_planes", depth)
+    p.tuple(doc.planes, inner)
+    p.member("units", depth)
+    p.node(choice("UnitSystem", "mm"), inner)
+    p.close(125, depth)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str_in(digest, .Lower)
+}
+
+/// SHA-256 of the compact document without its source, payload bytes and wrapper metadata.
+pub fn doc_digest(doc: Doc) -> str {
+    let p = Pen { out: std.bytes.Bytes.with_capacity(32768), digest: true }
+    p.doc(doc, 0)
+    sha256_hex(p.out)
+}
+
+pub fn decode_report(doc: Doc, partial: bool, size_hint: u64) -> std.bytes.Bytes {
+    let p = Pen { out: std.bytes.Bytes.with_capacity(size_hint), digest: false }
+    p.out.push_str("{\n  \"kind\": \"kit.decode\",\n  \"layer\": \"neutral\",\n  \"partial\": ")
+    p.out.push_str(if partial { "true" } else { "false" })
+    p.out.push_str(",\n  \"document\": ")
+    p.doc(doc, 1)
+    p.out.push_str("\n}\n")
+    let Pen { out, .. } = move p
+    move out
+}

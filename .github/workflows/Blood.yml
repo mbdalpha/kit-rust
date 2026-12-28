@@ -32,6 +32,7 @@ jobs:
             src
             Cli
             tools/BloodParity
+            re/catia/examples
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
@@ -63,3 +64,7 @@ jobs:
           uv venv --python 3.14 "$RUNNER_TEMP/venv"
           uv pip install --python "$RUNNER_TEMP/venv/bin/python" .
           "$RUNNER_TEMP/venv/bin/python" tools/BloodParity/CompareCli.py "$RUNNER_TEMP/venv/bin/kit" "$RUNNER_TEMP/kit-blood"
+
+      - name: Compare decoding with Python Kit
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" tools/BloodParity/CompareDecode.py "$RUNNER_TEMP/venv/bin/kit" "$RUNNER_TEMP/kit-blood" re/catia/examples

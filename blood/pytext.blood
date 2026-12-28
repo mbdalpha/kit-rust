@@ -9,9 +9,21 @@ fn push_hex4(mut out: std.bytes.Bytes, value: u32) {
     }
 }
 
-/// Matches Python json.dumps(text, ensure_ascii=True).
-pub fn push_json(mut out: std.bytes.Bytes, text: str) {
+fn is_plain(text: str, ascii_only: bool) -> bool {
+    let d: [u8] = text
+    for b in d {
+        if b < 32 || b == 34 || b == 92 || (ascii_only && b >= 127) { return false }
+    }
+    true
+}
+
+fn push_escaped(mut out: std.bytes.Bytes, text: str, ascii_only: bool) {
     out.push_byte(34)
+    if is_plain(text, ascii_only) {
+        out.push_str(text)
+        out.push_byte(34)
+        return
+    }
     for c in text.chars() {
         if c == 34 { out.push_str("\\\"") }
         else if c == 92 { out.push_str("\\\\") }
@@ -21,6 +33,7 @@ pub fn push_json(mut out: std.bytes.Bytes, text: str) {
         else if c == 8 { out.push_str("\\b") }
         else if c == 12 { out.push_str("\\f") }
         else if c >= 32 && c < 127 { out.push_byte(c.to_u8()) }
+        else if c >= 127 && !ascii_only { let _ = out.push_scalar(c) }
         else if c < 65536 { push_hex4(mut out, c) }
         else {
             let rest = c - 65536
@@ -30,6 +43,12 @@ pub fn push_json(mut out: std.bytes.Bytes, text: str) {
     }
     out.push_byte(34)
 }
+
+/// Matches Python json.dumps(text, ensure_ascii=True).
+pub fn push_json(mut out: std.bytes.Bytes, text: str) { push_escaped(mut out, text, true) }
+
+/// Matches Python json.dumps(text, ensure_ascii=False).
+pub fn push_json_unicode(mut out: std.bytes.Bytes, text: str) { push_escaped(mut out, text, false) }
 
 /// Matches Python repr() for text that is already known to be printable.
 pub fn repr_printable(text: str) -> str {

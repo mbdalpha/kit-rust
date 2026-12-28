@@ -1,13 +1,16 @@
 """Run the same arguments through Python Kit and Blood Kit and compare every byte.
 
 usage: CompareCli.py PYTHON_KIT BLOOD_KIT
+
+Run this with the interpreter that has Python Kit installed.
 """
 
 import json
-import os
-import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import tempfile
+from pathlib import Path
+
+from PythonKit import RunCase, RunPython
 
 KCases: list[list[str]] = [
     ["formats"],
@@ -73,20 +76,15 @@ KCases: list[list[str]] = [
 ]
 
 
-def RunCase(Program: str, Args: list[str]) -> tuple[int, bytes, bytes]:
-    Environ = {**os.environ, "COLUMNS": "80", "NO_COLOR": "1", "LC_ALL": "C.UTF-8"}
-    Result = subprocess.run(
-        [Program, *(Arg.encode("utf-8", "surrogateescape") for Arg in Args)],
-        capture_output=True, env=Environ, timeout=50, check=False,
-    )
-    return Result.returncode, Result.stdout, Result.stderr
-
-
 def MainEntry() -> int:
     Python, Blood = sys.argv[1:3]
-    with ThreadPoolExecutor(2) as Pool:
-        Wanted = list(Pool.map(lambda Args: RunCase(Python, Args), KCases))
+    with tempfile.TemporaryDirectory() as Name:
+        Wanted = RunPython(KCases, Path(Name))
     Failures = 0
+    for Index in (0, 1, 3, 39, 40, 41, 48):
+        if RunCase(Python, KCases[Index]) != Wanted[Index]:
+            Failures += 1
+            print("FORK DIFFERS", KCases[Index])
     for Args, Want in zip(KCases, Wanted, strict=True):
         Got = RunCase(Blood, Args)
         if Got != Want:
@@ -95,7 +93,7 @@ def MainEntry() -> int:
             for Name, Left, Right in zip(("exit", "stdout", "stderr"), Want, Got):
                 if Left != Right:
                     print(f"  {Name}\n    python {Left!r:.400}\n    blood  {Right!r:.400}")
-    print(f"{len(KCases) - Failures}/{len(KCases)} cases identical")
+    print(f"{len(KCases)} cases, {Failures} failures")
     return 1 if Failures else 0
 
 
