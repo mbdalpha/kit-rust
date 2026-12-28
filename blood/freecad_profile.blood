@@ -1,0 +1,179 @@
+namespace kit.freecad
+
+const TOUCH: f64 = 1e-7
+
+fn is_close(a: V2, b: V2) -> bool { hypot([a.x - b.x, a.y - b.y]) <= TOUCH }
+
+fn side(a: V2, b: V2, c: V2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+fn is_on_segment(p: V2, a: V2, b: V2) -> bool {
+    side(a, b, p).abs() <= TOUCH
+        && std.num.min(a.x, b.x) - TOUCH <= p.x && p.x <= std.num.max(a.x, b.x) + TOUCH
+        && std.num.min(a.y, b.y) - TOUCH <= p.y && p.y <= std.num.max(a.y, b.y) + TOUCH
+}
+
+fn has_opposite_signs(a: f64, b: f64) -> bool { (a > TOUCH && b < -TOUCH) || (a < -TOUCH && b > TOUCH) }
+
+fn do_segments_touch(a: V2, b: V2, c: V2, d: V2) -> bool {
+    if has_opposite_signs(side(a, b, c), side(a, b, d)) && has_opposite_signs(side(c, d, a), side(c, d, b)) { return true }
+    is_on_segment(c, a, b) || is_on_segment(d, a, b) || is_on_segment(a, c, d) || is_on_segment(b, c, d)
+}
+
+fn find_root(mut parents: Vec<u64>, start: u64) -> u64 {
+    let i = start
+    while parents[i] != i {
+        parents[i] = parents[parents[i]]
+        i = parents[i]
+    }
+    i
+}
+
+/// Groups coincident end points. None when a group holds two points that are not close themselves.
+fn cluster(points: Vec<V2>) -> Option<Vec<u64>> {
+    let parents: Vec<u64> = []
+    for i in 0..points.len() { parents.push(i) }
+    for i in 0..points.len() {
+        for k in i + 1..points.len() {
+            if !is_close(points[i], points[k]) { continue }
+            let a = find_root(mut parents, i)
+            let b = find_root(mut parents, k)
+            if a != b { parents[std.num.max(a, b)] = std.num.min(a, b) }
+        }
+    }
+    let roots: Vec<u64> = []
+    for i in 0..points.len() { roots.push(find_root(mut parents, i)) }
+    for i in 0..points.len() {
+        for k in i + 1..points.len() { if roots[i] == roots[k] && !is_close(points[i], points[k]) { return .None } }
+    }
+    .Some(move roots)
+}
+
+struct Ring { edges: Vec<u64>, corners: Vec<V2> }
+
+/// Follows the lines from `first` until they come back to its start.
+fn trace_ring(points: Vec<V2>, roots: Vec<u64>, incident: Vec<Vec<u64>>, mut left: Vec<bool>, first: u64) -> Option<Ring> {
+    let goal = roots[first * 2]
+    let at = roots[first * 2 + 1]
+    let ring = Ring { edges: [first], corners: [points[first * 2], points[first * 2 + 1]] }
+    left[first] = false
+    while at != goal {
+        let next: Option<u64> = .None
+        for edge in incident[at] {
+            if !left[edge] { continue }
+            if next.is_some() { return .None }
+            next = .Some(edge)
+        }
+        let .Some(edge) = next else { return .None }
+        if at == roots[edge * 2] {
+            at = roots[edge * 2 + 1]
+            ring.corners.push(points[edge * 2 + 1])
+        } else {
+            at = roots[edge * 2]
+            ring.corners.push(points[edge * 2])
+        }
+        ring.edges.push(edge)
+        left[edge] = false
+    }
+    let last = ring.corners.len() - 1
+    let closing = ring.corners[last]
+    ring.corners.truncate(last)
+    if !is_simple_ring(ring.corners, closing) { return .None }
+    .Some(move ring)
+}
+
+/// The last corner may differ from the first within the tolerance, so it takes part in the
+/// area and in the closing segment.
+fn is_simple_ring(corners: Vec<V2>, closing: V2) -> bool {
+    let count = corners.len()
+    if count < 3 { return false }
+    for i in 0..count { for k in i + 1..count { if corners[i].x == corners[k].x && corners[i].y == corners[k].y { return false } } }
+    let ends = corners.clone()
+    ends.push(closing)
+    let parts: Vec<f64> = []
+    for i in 0..count { parts.push(ends[i].x * ends[i + 1].y - ends[i + 1].x * ends[i].y) }
+    if sum(parts).abs() <= 1e-9 { return false }
+    for i in 0..count {
+        for k in i + 2..count {
+            if k == (i + count - 1) % count { continue }
+            if do_segments_touch(ends[i], ends[i + 1], ends[k], ends[k + 1]) { return false }
+        }
+    }
+    true
+}
+
+fn do_rings_touch(rings: Vec<Ring>) -> bool {
+    for i in 0..rings.len() {
+        for k in i + 1..rings.len() {
+            let a: view Vec<V2> = rings[i].corners
+            let b: view Vec<V2> = rings[k].corners
+            for p in 0..a.len() {
+                for q in 0..b.len() {
+                    if do_segments_touch(a[p], a[(p + 1) % a.len()], b[q], b[(q + 1) % b.len()]) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The closed outlines of a sketch as indices of its curves. Empty when any curve that is not
+/// construction geometry stays outside a clean outline.
+fn closed_profiles(geoms: Vec<Geom>, construction: Vec<bool>) -> Vec<Vec<u64>> {
+    let closed: Vec<Vec<u64>> = []
+    let lines: Vec<u64> = []
+    let points: Vec<V2> = []
+    let small = false
+    for i in 0..geoms.len() {
+        if construction[i] { continue }
+        match geoms[i] {
+            .Circle { radius, .. } => {
+                if radius <= 1e-9 { small = true }
+                closed.push([i])
+            }
+            .Conic { kind: .Ellipse, major, minor, trim: .None, .. } => {
+                if std.num.min(major, minor) <= 1e-9 { small = true }
+                closed.push([i])
+            }
+            .Line { start, end } => {
+                lines.push(i)
+                points.push(start)
+                points.push(end)
+            }
+            _ => return [],
+        }
+    }
+    if closed.len() > 0 { return if small || lines.len() > 0 { [] } else { move closed } }
+    let .Some(roots) = cluster(points) else { return [] }
+    let incident: Vec<Vec<u64>> = []
+    for _ in 0..points.len() { incident.push([]) }
+    for i in 0..lines.len() {
+        if roots[i * 2] == roots[i * 2 + 1] { return [] }
+        incident[roots[i * 2]].push(i)
+        incident[roots[i * 2 + 1]].push(i)
+    }
+    for edges in incident { if edges.len() != 0 && edges.len() != 2 { return [] } }
+    let left: Vec<bool> = []
+    for _ in 0..lines.len() { left.push(true) }
+    let rings: Vec<Ring> = []
+    for i in 0..lines.len() {
+        if !left[i] { continue }
+        let .Some(ring) = trace_ring(points, roots, incident, mut left, i) else { return [] }
+        rings.push(move ring)
+    }
+    if do_rings_touch(rings) { return [] }
+    let found: Vec<Vec<u64>> = []
+    for ring in rings {
+        let ids: Vec<u64> = []
+        for edge in ring.edges { ids.push(lines[edge]) }
+        found.push(move ids)
+    }
+    move found
+}
+
+test "a square closes and a bow tie does not" {
+    let p: Vec<V2> = [V2 { x: 0.0, y: 0.0 }, V2 { x: 2.0, y: 0.0 }, V2 { x: 2.0, y: 2.0 }, V2 { x: 0.0, y: 2.0 }]
+    let square: Vec<Geom> = [Geom.Line { start: p[0], end: p[1] }, Geom.Line { start: p[1], end: p[2] }, Geom.Line { start: p[2], end: p[3] }, Geom.Line { start: p[3], end: p[0] }]
+    assert closed_profiles(square, [false, false, false, false]).len() == 1
+    let tie: Vec<Geom> = [Geom.Line { start: p[0], end: p[2] }, Geom.Line { start: p[2], end: p[1] }, Geom.Line { start: p[1], end: p[3] }, Geom.Line { start: p[3], end: p[0] }]
+    assert closed_profiles(tie, [false, false, false, false]).len() == 0
+}

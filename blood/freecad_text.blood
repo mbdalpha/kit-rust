@@ -1,0 +1,193 @@
+namespace kit.freecad.text
+
+/// What Python's `int()` makes of some text. `Huge` is a whole number beyond 64 bits.
+@derive(Copy)
+pub enum Whole { Bad, Value { value: i64 }, Huge }
+
+/// The length of the Python whitespace character that starts at `at`, or 0.
+fn space_at(d: [u8], at: u64) -> u64 {
+    let b = d[at]
+    if b == 32 || (b >= 9 && b <= 13) || (b >= 28 && b <= 31) { return 1 }
+    if b == 0xc2 && at + 1 < d.len() && (d[at + 1] == 0x85 || d[at + 1] == 0xa0) { return 2 }
+    if at + 2 >= d.len() { return 0 }
+    let wide = (b.to_u64() << 16) | (d[at + 1].to_u64() << 8) | d[at + 2].to_u64()
+    if wide == 0xe19a80 || (wide >= 0xe28080 && wide <= 0xe2808a) || wide == 0xe280a8 || wide == 0xe280a9 || wide == 0xe280af || wide == 0xe2819f || wide == 0xe38080 { return 3 }
+    0
+}
+
+/// Python's `str.strip()`.
+pub fn strip(s: str) -> view str from { s } {
+    let d: [u8] = s
+    let from: u64 = 0
+    while from < d.len() {
+        let n = space_at(d, from)
+        if n == 0 { break }
+        from += n
+    }
+    let end = d.len()
+    while end > from {
+        let size: u64 = 1
+        while size < 3 && end - size > from && d[end - size] >= 128 && d[end - size] < 192 { size += 1 }
+        if space_at(d[..end], end - size) != size { break }
+        end -= size
+    }
+    s[from..end]
+}
+
+/// Python's `str.split()`.
+pub fn split(s: str) -> Vec<str> {
+    let d: [u8] = s
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let n = space_at(d, at)
+        if n == 0 {
+            at += 1
+            continue
+        }
+        if at > from { parts.push(s[from..at].clone()) }
+        at += n
+        from = at
+    }
+    if at > from { parts.push(s[from..at].clone()) }
+    move parts
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Python also takes digits of other scripts, which are refused.
+fn check_ascii(s: str) fails { kit.doc.Stop } {
+    let d: [u8] = s
+    for b in d { if b >= 128 { fail kit.cfv.unported("numbers written with non-ASCII characters") } }
+}
+
+pub fn whole(text: str) -> Whole fails { kit.doc.Stop } {
+    let s: view str = strip(text)
+    check_ascii(s)?
+    let d: [u8] = s
+    let negative = d.len() > 0 && d[0] == '-'
+    let at: u64 = if negative || (d.len() > 0 && d[0] == '+') { 1 } else { 0 }
+    if at == d.len() { return .Bad }
+    let value: u64 = 0
+    let huge = false
+    let digits: u64 = 0
+    let after_digit = false
+    for k in at..d.len() {
+        if d[k] == '_' {
+            if !after_digit || k + 1 == d.len() { return .Bad }
+            after_digit = false
+            continue
+        }
+        if !is_digit(d[k]) { return .Bad }
+        after_digit = true
+        digits += 1
+        let digit = (d[k] - '0').to_u64()
+        if huge || value > (0x7fff_ffff_ffff_ffff - digit) / 10 { huge = true } else { value = value * 10 + digit }
+    }
+    // Python refuses to convert longer digit strings.
+    if digits > 4300 { return .Bad }
+    if huge { return .Huge }
+    .Value(if negative { 0 - value.to_i64() } else { value.to_i64() })
+}
+
+/// Python's `float()`, or none where it raises.
+pub fn float(text: str) -> Option<f64> fails { kit.doc.Stop } {
+    let s: view str = strip(text)
+    let d: [u8] = s
+    let plain = d.len() > 0
+    for b in d { if !(is_digit(b) || b == '-' || b == '.') { plain = false } }
+    if plain {
+        let x = std.num.parse_f64_bytes(d) catch { _ => return .None }
+        return .Some(x)
+    }
+    check_ascii(s)?
+    if !s.contains("_") {
+        let x = std.num.parse_f64_bytes(d) catch { _ => return .None }
+        return .Some(x)
+    }
+    let kept = std.bytes.Bytes.new()
+    for k in 0..d.len() {
+        if d[k] != '_' {
+            kept.push_byte(d[k])
+            continue
+        }
+        if k == 0 || k + 1 == d.len() || !is_digit(d[k - 1]) || !is_digit(d[k + 1]) { return .None }
+    }
+    let x = std.num.parse_f64_bytes(kept) catch { _ => return .None }
+    .Some(x)
+}
+
+/// Python's `casefold()` as far as it can give ASCII letters. Other characters stay as they are.
+pub fn fold(text: str) -> str {
+    let d: [u8] = text
+    let lower = std.bytes.Bytes.new()
+    let ascii = true
+    for b in d {
+        lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        if b >= 128 { ascii = false }
+    }
+    let out = lower.to_str() ?? ""
+    if ascii { return move out }
+    let pairs: [(str, str); 19] = [
+        ("\u{df}", "ss"), ("\u{1e9e}", "ss"), ("\u{17f}", "s"), ("\u{212a}", "k"), ("\u{fb00}", "ff"), ("\u{fb01}", "fi"),
+        ("\u{fb02}", "fl"), ("\u{fb03}", "ffi"), ("\u{fb04}", "ffl"), ("\u{fb05}", "st"), ("\u{fb06}", "st"), ("\u{130}", "i\u{307}"),
+        ("\u{149}", "\u{2bc}n"), ("\u{1f0}", "j\u{30c}"), ("\u{1e96}", "h\u{331}"), ("\u{1e97}", "t\u{308}"), ("\u{1e98}", "w\u{30a}"),
+        ("\u{1e99}", "y\u{30a}"), ("\u{1e9a}", "a\u{2be}"),
+    ]
+    for pair in pairs { out = out.replace(pair.0, pair.1) }
+    move out
+}
+
+pub fn is_ascii(s: str) -> bool {
+    let d: [u8] = s
+    for b in d { if b >= 128 { return false } }
+    true
+}
+
+/// Python's `repr()` of text.
+pub fn repr(text: str) -> str {
+    let quote = if text.contains("'") && !text.contains("\"") { "\"" } else { "'" }
+    let out = quote.clone()
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char(text, at)
+        let code: u32 = decoded.c
+        at += decoded.len
+        if code == 92 || (code == 39 && quote == "'") {
+            out.push("\\")
+            std.text.push_scalar(mut out, code)
+        } else if code == 10 { out.push("\\n") } else if code == 13 { out.push("\\r") } else if code == 9 { out.push("\\t") } else if kit.unicode.is_printable(code) {
+            std.text.push_scalar(mut out, code)
+        } else if code < 256 { push_code(mut out, "\\x", code, 2) } else if code < 65536 { push_code(mut out, "\\u", code, 4) } else { push_code(mut out, "\\U", code, 8) }
+    }
+    out.push(quote)
+    move out
+}
+
+fn push_code(mut out: str, mark: str, code: u32, width: u64) {
+    out.push(mark)
+    for k in 0..width {
+        let digit = (code >> ((width - 1 - k) * 4).to_u32()) & 15
+        std.text.push_scalar(mut out, if digit < 10 { 48 + digit } else { 87 + digit })
+    }
+}
+
+fn is_whole(text: str, value: i64) -> bool {
+    let w = whole(text) catch { _ => return false }
+    w is .Value(v) && v == value
+}
+
+test "whole numbers follow Python" {
+    assert is_whole(" +1_0\n", 10)
+    assert is_whole("-9223372036854775807", -9223372036854775807)
+    assert is_whole("9223372036854775807", 9223372036854775807)
+    assert whole("9223372036854775808")? is .Huge
+    assert whole("92233720368547758070")? is .Huge
+    for bad in ["", "-", "1__0", "_1", "1_", "1.0", "0x1"] { assert whole(bad)? is .Bad }
+}
+
+test "stripping removes Python's whitespace" {
+    assert strip("\u{3000} a b\u{a0}\u{85}").eq("a b")
+    assert split(" a\u{2003}b  c ").len() == 3
+}

@@ -1,0 +1,311 @@
+namespace kit.freecad
+
+/// What the documents reached from one file share: which files are open, and what was read.
+struct Reads { root: str, open: Vec<str>, docs: Map<str, kit.doc.Doc>, count: u64, bytes: u64 }
+
+/// A file that components link to, with the name it is linked by and its place below the root.
+struct LinkedFile { file: str, identity: str, doc: kit.doc.Doc }
+
+struct Links { read: Vec<LinkedFile>, missing: Vec<Missing> }
+
+const MAX_LINK_DEPTH: u64 = 16
+const MAX_LINKED_FILES: u64 = 256
+const MAX_LINKED_SIZE: u64 = 536870912
+const MAX_LINKED_TOTAL: u64 = 1073741824
+
+fn read_links(n: Native, path: str, mut reads: Reads, depth: u64) -> Links needs { std.sys.Fs } fails { kit.doc.Stop } {
+    let files: Vec<str> = []
+    for o in n.objs {
+        if !is_link(n, o) { continue }
+        let file = linked_object(n, o).file
+        if file.len() > 0 && !files.contains(file) { files.push(move file) }
+    }
+    files.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+    let folder = folder_of(path)
+    let links = Links { read: [], missing: [] }
+    for file in files {
+        if depth >= MAX_LINK_DEPTH {
+            links.missing.push(Missing { file: file.clone(), reason: "external reference depth exceeds safe limits" })
+            continue
+        }
+        let found = find_link(folder, reads, file) catch {
+            NoLink.Because(reason) => {
+                links.missing.push(Missing { file: file.clone(), reason: move reason })
+                continue
+            }
+        }
+        if !reads.docs.contains_str(found) {
+            let doc = read_linked(found, mut reads, depth) catch {
+                kit.doc.Stop.Failed { message, .. } => {
+                    links.missing.push(Missing { file: file.clone(), reason: message.clone() })
+                    continue
+                }
+                _ => ?,
+            }
+            reads.docs.insert(found.clone(), move doc)
+        }
+        let .Some(doc) = reads.docs.get_view_str(found) else { continue }
+        links.read.push(LinkedFile { file: file.clone(), identity: found[reads.root.len() + 1..].clone(), doc: doc.to_owned() })
+    }
+    move links
+}
+
+fn folder_of(path: str) -> str {
+    let d: [u8] = path
+    let slash: u64 = 0
+    for i in 0..d.len() { if d[i] == '/' { slash = i } }
+    path[..slash].clone()
+}
+
+fn file_name(path: str) -> str {
+    let d: [u8] = path
+    let from = d.len()
+    while from > 0 && d[from - 1] != '/' { from -= 1 }
+    path[from..].clone()
+}
+
+enum NoLink { Because { reason: str } }
+
+/// The real path of a linked file, which must lie below the folder of the first document.
+fn find_link(folder: str, reads: Reads, file: str) -> str needs { std.sys.Fs } fails { NoLink } {
+    if file.starts_with("/") { fail NoLink.Because { reason: "absolute external paths are not allowed" } }
+    let outside = "external reference is missing or outside the document root"
+    let found = std.sys.Fs.resolve("$folder/${posix_path(file)}") catch { _ => fail NoLink.Because { reason: outside.clone() } }
+    // Resolving accepts a missing last part, which Python does not.
+    let _ = std.sys.Fs.stat(found) catch { _ => fail NoLink.Because { reason: outside.clone() } }
+    if !found.eq(reads.root) && !found.starts_with("${reads.root}/") { fail NoLink.Because { reason: outside.clone() } }
+    let name = file_name(found)
+    while name.starts_with(".") { name = name[1..].clone() }
+    let low = kit.freecad.text.fold(name)
+    if low.len() <= ".fcstd".len() || !low.ends_with(".fcstd") { fail NoLink.Because { reason: "external reference is not an FCStd document" } }
+    if reads.open.contains(found) { fail NoLink.Because { reason: "external reference cycle detected" } }
+    move found
+}
+
+fn read_linked(path: str, mut reads: Reads, depth: u64) -> kit.doc.Doc needs { std.sys.Fs } fails { kit.doc.Stop } {
+    let unreadable = "external reference is unreadable"
+    let info = std.sys.Fs.stat(path) catch { _ => fail bad(unreadable) }
+    if info.len > MAX_LINKED_SIZE || reads.count >= MAX_LINKED_FILES || reads.bytes + info.len > MAX_LINKED_TOTAL {
+        fail bad("external reference exceeds safe limits")
+    }
+    let data = std.sys.Fs.read(path) catch { _ => fail bad(unreadable) }
+    reads.count += 1
+    reads.bytes += data.len()
+    reads.open.push(path.clone())
+    let doc = read_document(path, move data, mut reads, depth + 1) catch {
+        e => {
+            reads.open.truncate(reads.open.len() - 1)
+            fail move e
+        }
+    }
+    reads.open.truncate(reads.open.len() - 1)
+    move doc
+}
+
+/// Every file that a string table or a shape property already accounts for.
+fn accounted_files(n: Native) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for o in n.objs {
+        for p in o.props {
+            if n.xml.child(p.node, "Part").is_none() { continue }
+            for k in n.xml.carrying(p.node, "file") { let _ = names.insert(n.xml.get(k, "file").to_owned()) }
+        }
+    }
+    for t in string_tables(n) { for k in t..n.xml.elems[t].end.to_u64() { let _ = names.insert(n.xml.get(k, "file").to_owned()) } }
+    move names
+}
+
+fn string_tables(n: Native) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for k in n.xml.all(0) { if n.xml.is_tag(k, "StringHasher") || n.xml.is_tag(k, "StringHasher2") { found.push(k) } }
+    move found
+}
+
+fn root_text(n: Native, key: str) -> kit.doc.Node { kit.doc.text(n.xml.get(0, key).to_owned()) }
+
+/// `linked` holds the files that no assembly record carries.
+fn metadata_of(n: Native, move linked: Vec<LinkedFile>) -> kit.doc.Node {
+    let objects: Vec<kit.doc.Node> = []
+    for o in n.objs { objects.push(snapshot(n, o)) }
+    let fields: Vec<kit.doc.Field> = [
+        kit.doc.f("schema_version", root_text(n, "SchemaVersion")), kit.doc.f("file_version", root_text(n, "FileVersion")), kit.doc.f("program_version", root_text(n, "ProgramVersion")),
+        kit.doc.f("entry_order", texts(n.order)), kit.doc.f("objects", kit.doc.Node.List(move objects)),
+    ]
+    if n.xml.child(0, "Properties") is .Some(k) { fields.push(kit.doc.f("document_properties", elem(n.xml, k))) }
+    let tables = string_tables(n)
+    let files: Vec<kit.doc.Node> = []
+    for t in tables {
+        for k in t..n.xml.elems[t].end.to_u64() {
+            let name = n.xml.get(k, "file").to_owned()
+            if name.len() > 0 && n.entries.contains_str(name) { files.push(stream_node(n, name)) }
+        }
+    }
+    if tables.len() > 0 || n.xml.get(0, "StringHasher").len() > 0 {
+        fields.push(kit.doc.f("string_hasher", kit.doc.Node.Dict([
+            kit.doc.f("attribute", root_text(n, "StringHasher")), kit.doc.f("entries", kit.doc.Node.List(move files)), kit.doc.f("nodes", elems(n.xml, tables)),
+        ])))
+    }
+    let known = accounted_files(n)
+    let rest: Vec<kit.doc.Node> = []
+    for name in n.order { if !known.contains(name) { rest.push(stream_node(n, name)) } }
+    if rest.len() > 0 { fields.push(kit.doc.f("entries", kit.doc.Node.List(move rest))) }
+    let outer: Vec<kit.doc.Node> = []
+    for l in move linked {
+        outer.push(kit.doc.dict([kit.doc.f("file", kit.doc.text(l.file)), kit.doc.f("identity", kit.doc.text(l.identity)), kit.doc.f("document", kit.doc.Node.Doc(Box.new(move l.doc)))]))
+    }
+    if outer.len() > 0 { fields.push(kit.doc.f("external_documents", kit.doc.Node.List(move outer))) }
+    kit.doc.dict(move fields)
+}
+
+struct Configurations { ids: Vec<str>, nodes: Vec<kit.doc.Node> }
+
+fn read_configurations(n: Native, ranks: Map<str, u64>) -> Configurations {
+    let found = Configurations { ids: [], nodes: [] }
+    for o in n.objs {
+        let id = string(n, o, "KitConfigurationId")
+        if id.len() == 0 { continue }
+        let parent = ""
+        if n.by_name.get_view_str(link(n, o, "ParentConfiguration")) is .Some(k) { parent = string(n, n.objs[k.to_owned()], "KitConfigurationId") }
+        let hidden: Vec<str> = []
+        for name in link_list(n, o, "SuppressedFeatures") { if ranks.contains_str(name) { hidden.push("freecad:feature:$name") } }
+        found.nodes.push(configuration_node(id, label(n, o), flag(n, o, "Active", false), parent, hidden, [kit.doc.f("freecad", snapshot(n, o))]))
+        found.ids.push(move id)
+    }
+    if found.ids.len() == 0 { found.nodes.push(configuration_node("freecad:configuration:default", "Default", true, "", [], [])) }
+    move found
+}
+
+fn diagnostics_of(n: Native, steps: Vec<Step>, meshes: Meshes, missing: Vec<Missing>) -> Vec<kit.doc.Node> {
+    let found: Vec<kit.doc.Node> = []
+    let types: Vec<str> = []
+    for s in steps { if s.kind.eq("native") && !types.contains(n.objs[s.object].type_id) { types.push(n.objs[s.object].type_id.clone()) } }
+    types.sort_by({ (a: str, b: str) -> std.Ordering => a.cmp(b) })
+    if types.len() > 0 {
+        found.push(diagnostic("freecad.native_features_preserved", "FreeCAD feature types were preserved as native operations", "info", [kit.doc.f("type_ids", texts(types))]))
+    }
+    if meshes.stored > meshes.nodes.len() {
+        found.push(diagnostic("freecad.unparsed_mesh_data", "FreeCAD mesh data was preserved but could not be normalized", "warning", [
+            kit.doc.f("property_count", kit.doc.int(meshes.stored)), kit.doc.f("normalized_count", kit.doc.int(meshes.nodes.len())),
+        ]))
+    }
+    if missing.len() > 0 {
+        found.push(diagnostic("freecad.unresolved_external_documents", "FreeCAD external component documents could not be resolved", "warning", [kit.doc.f("references", missing_nodes(missing))]))
+    }
+    move found
+}
+
+/// The checks of Python's document validation that a FreeCAD file can fail.
+fn check_document(b: Build, selections: Vec<Selection>, configurations: Configurations, assembly: Option<Assembly>) fails { kit.doc.Stop } {
+    let problems: Vec<str> = []
+    if has_repeats(configurations.ids) { problems.push("duplicate configuration id") }
+    let ids: Vec<str> = []
+    for p in b.params { ids.push(p.id.clone()) }
+    if has_repeats(ids) { problems.push("duplicate parameter id") }
+    ids = []
+    for p in b.planes { ids.push(p.id.clone()) }
+    if has_repeats(ids) { problems.push("duplicate support plane id") }
+    ids = []
+    for s in selections { ids.push(s.id.clone()) }
+    if has_repeats(ids) { problems.push("duplicate selection id") }
+    if assembly is .Some(a) { for p in a.repeated { problems.push(p.clone()) } }
+    if problems.len() == 0 { return }
+    let all = ""
+    for p in problems {
+        if all.len() > 0 { all.push("; ") }
+        all.push(p)
+    }
+    fail bad(all)
+}
+
+/// The document's own file as a payload, with the digest that proves an unchanged replay.
+fn own_payload(n: Native, name: str, size: u64, sha256: str, digest: str) -> kit.doc.Node {
+    let span = kit.doc.record("ProvenanceSpan", [
+        kit.doc.f("stream", kit.doc.text(DOCUMENT)), kit.doc.f("offset", kit.doc.int(0)), kit.doc.f("length", kit.doc.int(n.xml_size)), kit.doc.f("record_kind", kit.doc.text("xml")),
+    ])
+    payload_node("freecad:native-document", "freecad.fcstd", "native_document", "FreeCAD Schema ${n.xml.get(0, "SchemaVersion")}", sha256, kit.doc.Node.Slice { at: 0, len: size }, name,
+        provenance_with(DOCUMENT, [move span]), [
+            kit.doc.f("object_count", kit.doc.int(n.objs.len())), kit.doc.f("entry_order", texts(n.order)),
+            kit.doc.f("freecad.replay_semantic_sha256", kit.doc.text(digest)), kit.doc.f("freecad.replay_sketch_profile", kit.doc.text("explicit-suppression")),
+        ], "document", ".FCStd")
+}
+
+fn binding_payload(name: str, digest: [u8], sha256: str) -> kit.doc.Node {
+    let raw: Vec<u8> = []
+    for b in digest { raw.push(b) }
+    payload_node("freecad:native-document-binding", "freecad.fcstd.sha256", "native_document_binding", "sha256", kit.doc.sha256_hex(digest), kit.doc.Node.Blob(move raw), name,
+        provenance(sha256), [], "verification", ".sha256")
+}
+
+/// Reads a document that FreeCAD itself wrote.
+fn read_native(path: str, move data: Vec<u8>) -> kit.doc.Doc needs { std.sys.Fs } fails { kit.doc.Stop } {
+    let reads = Reads { root: folder_of(path), open: [path.clone()], docs: Map.new(), count: 1, bytes: data.len() }
+    read_document(path, move data, mut reads, 0)?
+}
+
+fn read_document(path: str, move data: Vec<u8>, mut reads: Reads, depth: u64) -> kit.doc.Doc needs { std.sys.Fs } fails { kit.doc.Stop } {
+    let n = load(data, true)?
+    let hash = std.crypto.sha256(data)
+    let sha256 = std.enc.hex_str_in(hash, .Lower)
+    let size = data.len()
+    for o in n.objs { n.snapshots.push(kit.doc.write_once(snapshot_tree(n, o), mut data)) }
+    let links = read_links(n, path, mut reads, depth)?
+    let has_links = links.read.len() + links.missing.len() > 0
+    let b = Build { data: move data, params: [], used: [], planes: [], sketches: [] }
+    read_sketches(n, mut b)?
+    let features = ordered_features(n)?
+    let ranks: Map<str, u64> = Map.new()
+    for i in 0..features.len() { ranks.insert(n.objs[features[i]].name.clone(), i) }
+    let shapes = read_shapes(n, ranks)
+    let meshes = read_meshes(n)?
+    let selections: Vec<Selection> = []
+    explicit_selections(n, mut selections)?
+    let steps: Vec<Step> = []
+    for i in 0..features.len() { steps.push(read_step(n, i, features, ranks, shapes, mut b, mut selections)?) }
+    link_pad_lengths(n, steps, mut b)?
+    let root = assembly_root(n)
+    let bodies = read_bodies(n, steps, ranks, shapes, root.is_some())
+    let brep = decoded_shapes(n, shapes, bodies)?
+    let assembly: Option<Assembly> = .None
+    if root is .Some(r) { assembly = .Some(read_assembly(n, r, shapes, links, sha256, mut b)?) }
+    add_other_expressions(n, mut b)
+    let diagnostics = diagnostics_of(n, steps, meshes, links.missing)
+    let configurations = read_configurations(n, ranks)
+    check_document(b, selections, configurations, assembly)?
+    if link_aliases(n, mut b)? is .Some(d) { diagnostics.push(move d) }
+
+    let caps = kit.doc.Caps {
+        parameters: b.params.len() > 0, planes: b.planes.len() > 0, sketches: b.sketches.len() > 0, selections: selections.len() > 0, bodies: bodies.len() > 0, configurations: true,
+        brep: shapes.len() > 0, tessellation: meshes.nodes.len() > 0, external_references: has_links, native_payloads: true, provenance: true, roundtrip: true,
+    }
+    if root.is_some() { links.read = [] }
+    for p in b.params { if p.source.len() > 0 { caps.expressions = true } }
+    for s in steps { if !s.kind.eq("imported") { caps.history = true } }
+    for body in bodies { if body.has_material { caps.materials = true } }
+    let doc = kit.doc.Doc {
+        data: move b.data, assembly: kit.doc.none(), bodies: [], payloads: [], caps, diagnostics: move diagnostics, features: [], planes: [],
+        metadata: [kit.doc.f("freecad", metadata_of(n, move links.read))],
+        source: kit.doc.record("CadSource", [
+            kit.doc.f("format_id", kit.doc.text("freecad.fcstd")), kit.doc.f("path", kit.doc.text(path)), kit.doc.f("sha256", kit.doc.text(sha256)),
+            kit.doc.f("container_version", root_text(n, "FileVersion")), kit.doc.f("application_version", root_text(n, "ProgramVersion")),
+            kit.doc.f("attributes", kit.doc.Node.Dict([kit.doc.f("freecad_schema_version", root_text(n, "SchemaVersion"))])),
+        ]),
+        sha256: sha256.clone(), brep: move brep, configurations: move configurations.nodes, meshes: move meshes.nodes, digest_payloads: .Some(shapes.len()),
+    }
+    if move assembly is .Some(a) {
+        doc.caps = doc.caps.with(a.caps)
+        doc.assembly = move a.node
+    }
+    for body in move bodies { doc.bodies.push(move body.node) }
+    for s in move steps { doc.features.push(move s.node) }
+    for p in move b.planes { doc.planes.push(move p.node) }
+    for p in move b.params { doc.parameters.push(param_node(move p)) }
+    for s in move selections { doc.selections.push(move s.node) }
+    for s in move b.sketches { doc.sketches.push(move s.node) }
+    for s in shapes { doc.payloads.push(shape_node(n, s, s.id, s.feature, sha256)) }
+
+    let name = file_name(path)
+    let digest = kit.doc.doc_digest(doc)
+    doc.payloads.push(own_payload(n, name, size, sha256, digest))
+    doc.payloads.push(binding_payload(name, hash, sha256))
+    move doc
+}

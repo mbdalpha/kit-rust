@@ -1,0 +1,464 @@
+namespace kit.freecad.xml
+
+/// The text is not well-formed XML. Python Kit gives one message for every such case.
+pub struct Malformed {}
+
+@derive(Copy)
+pub struct Span { at: u32, len: u32 }
+
+@derive(Copy)
+pub struct Attr { key: Span, value: Span }
+
+/// One element. Elements lie in document order, so `end` bounds everything below it, and
+/// 0 in `next` means that it has no later sibling.
+@derive(Copy)
+pub struct Elem { tag: Span, text: Span, attrs: u32, attrs_end: u32, next: u32, end: u32 }
+
+/// A parsed document. Spans point into `pool`: the source, then text that needed decoding.
+pub struct Xml { pool: str, elems: Vec<Elem>, attrs: Vec<Attr>, deepest: u64 }
+
+const NONE: Span = Span { at: 0, len: 0 }
+
+fn span(from: u64, to: u64) -> Span { Span { at: from.to_u32(), len: (to - from).to_u32() } }
+
+pub fn Xml.str(x: Xml, s: Span) -> view str from { x } { x.pool[s.at.to_u64()..s.at.to_u64() + s.len.to_u64()] }
+
+pub fn Xml.tag(x: Xml, i: u64) -> view str from { x } { x.str(x.elems[i].tag) }
+
+pub fn Xml.is_tag(x: Xml, i: u64, tag: str) -> bool { x.tag(i).eq(tag) }
+
+pub fn Xml.text(x: Xml, i: u64) -> view str from { x } { x.str(x.elems[i].text) }
+
+/// The span of an attribute's value.
+pub fn Xml.at(x: Xml, i: u64, key: str) -> Option<Span> {
+    let e = x.elems[i]
+    for k in e.attrs.to_u64()..e.attrs_end.to_u64() {
+        if x.str(x.attrs[k].key).eq(key) { return .Some(x.attrs[k].value) }
+    }
+    .None
+}
+
+pub fn Xml.has(x: Xml, i: u64, key: str) -> bool { x.at(i, key).is_some() }
+
+/// An attribute's value, or empty text when it is missing.
+pub fn Xml.get(x: Xml, i: u64, key: str) -> view str from { x } {
+    if x.at(i, key) is .Some(s) { return x.str(s) }
+    x.str(NONE)
+}
+
+pub fn Xml.first(x: Xml, i: u64) -> Option<u64> {
+    if x.elems[i].end.to_u64() > i + 1 { .Some(i + 1) } else { .None }
+}
+
+pub fn Xml.next(x: Xml, i: u64) -> Option<u64> {
+    let n = x.elems[i].next.to_u64()
+    if n == 0 { .None } else { .Some(n) }
+}
+
+/// The first child named `tag`.
+pub fn Xml.child(x: Xml, i: u64, tag: str) -> Option<u64> {
+    let at = x.first(i)
+    while at is .Some(k) {
+        if x.is_tag(k, tag) { return .Some(k) }
+        at = x.next(k)
+    }
+    .None
+}
+
+pub fn Xml.all(x: Xml, i: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = x.first(i)
+    while at is .Some(k) {
+        found.push(k)
+        at = x.next(k)
+    }
+    move found
+}
+
+pub fn Xml.children(x: Xml, i: u64, tag: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = x.first(i)
+    while at is .Some(k) {
+        if x.is_tag(k, tag) { found.push(k) }
+        at = x.next(k)
+    }
+    move found
+}
+
+/// Every `tag` child of every `outer` child, as the path `./outer/tag` finds them.
+pub fn Xml.under(x: Xml, i: u64, outer: str, tag: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let at = x.first(i)
+    while at is .Some(k) {
+        if x.is_tag(k, outer) {
+            let inner = x.first(k)
+            while inner is .Some(m) {
+                if x.is_tag(m, tag) { found.push(m) }
+                inner = x.next(m)
+            }
+        }
+        at = x.next(k)
+    }
+    move found
+}
+
+/// Descendants that carry the attribute `key`, in document order.
+pub fn Xml.carrying(x: Xml, i: u64, key: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    for k in i + 1..x.elems[i].end.to_u64() { if x.has(k, key) { found.push(k) } }
+    move found
+}
+
+struct Reader { at: u64, pool: str, scratch: std.bytes.Bytes }
+
+fn is_space(b: u8) -> bool { b == 32 || b == 10 || b == 13 || b == 9 }
+fn is_start(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' || b == '_' }
+fn is_name(b: u8) -> bool { is_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.' }
+
+fn skip_space(d: [u8], mut at: u64) { while at < d.len() && is_space(d[at]) { at += 1 } }
+
+fn begins(d: [u8], at: u64, mark: [u8]) -> bool {
+    at + mark.len() <= d.len() && std.bytes.cmp(d[at..at + mark.len()], mark) is .Equal
+}
+
+/// Namespaces and non-ASCII names change what Python returns for a name, so they are refused.
+fn read_name(d: [u8], mut at: u64) -> Span fails { Malformed, kit.doc.Stop } {
+    let from = at
+    if at < d.len() && is_start(d[at]) {
+        at += 1
+        while at < d.len() && is_name(d[at]) { at += 1 }
+    }
+    if at < d.len() && (d[at] >= 128 || d[at] == ':') { fail kit.cfv.unported("XML names with a namespace or non-ASCII letters") }
+    if at == from { fail Malformed {} }
+    span(from, at)
+}
+
+/// Decodes `&name;` or `&#code;` at `at` onto the scratch text.
+fn Reader.reference(mut r: Reader, d: [u8]) fails { Malformed } {
+    let end = std.bytes.find_byte(d, r.at, d.len(), ';')
+    if end == d.len() || end == r.at + 1 { fail Malformed {} }
+    let body = d[r.at + 1..end]
+    r.at = end + 1
+    if body[0] != '#' {
+        let plain: u8 = 0
+        if std.bytes.eq(body, b"lt") { plain = '<' }
+        if std.bytes.eq(body, b"gt") { plain = '>' }
+        if std.bytes.eq(body, b"amp") { plain = '&' }
+        if std.bytes.eq(body, b"quot") { plain = '"' }
+        if std.bytes.eq(body, b"apos") { plain = '\'' }
+        if plain == 0 { fail Malformed {} }
+        r.scratch.push_byte(plain)
+        return
+    }
+    let hex = body.len() > 1 && body[1] == 'x'
+    let digits = if hex { body[2..] } else { body[1..] }
+    if digits.len() == 0 { fail Malformed {} }
+    let code: u32 = 0
+    for b in digits {
+        let low = b | 32
+        let value: u32 = 99
+        if b >= '0' && b <= '9' { value = (b - '0').to_u32() }
+        if hex && low >= 'a' && low <= 'f' { value = (low - 'a').to_u32() + 10 }
+        if value == 99 { fail Malformed {} }
+        code = code * (if hex { 16 } else { 10 }) + value
+        if code > 0x10ffff { fail Malformed {} }
+    }
+    if !is_char(code) { fail Malformed {} }
+    r.scratch.push_str(std.text.from_scalar(code))
+}
+
+fn is_char(code: u32) -> bool {
+    if code < 32 { return code == 9 || code == 10 || code == 13 }
+    !(code >= 0xd800 && code <= 0xdfff) && code != 0xfffe && code != 0xffff
+}
+
+/// Moves the decoded text into the pool.
+fn Reader.keep(mut r: Reader) -> Span fails { Malformed } {
+    if r.scratch.len() == 0 { return NONE }
+    let from = r.pool.len()
+    std.text.push_utf8(mut r.pool, r.scratch) catch { _ => fail Malformed {} }
+    r.scratch.clear()
+    span(from, r.pool.len())
+}
+
+/// Reads a quoted value. Line breaks and tabs become spaces, as XML asks for.
+fn Reader.value(mut r: Reader, d: [u8]) -> Span fails { Malformed } {
+    if r.at >= d.len() || (d[r.at] != '"' && d[r.at] != '\'') { fail Malformed {} }
+    let quote = d[r.at]
+    r.at += 1
+    let from = r.at
+    let plain = from
+    while plain < d.len() && d[plain] != quote && d[plain] >= 32 && d[plain] != '&' && d[plain] != '<' { plain += 1 }
+    if plain == d.len() || d[plain] == '<' { fail Malformed {} }
+    if d[plain] == quote {
+        r.at = plain + 1
+        return span(from, plain)
+    }
+    r.scratch.push_bytes(d[from..plain])
+    r.at = plain
+    while true {
+        if r.at >= d.len() { fail Malformed {} }
+        let b = d[r.at]
+        if b == quote { break }
+        if b == '<' { fail Malformed {} }
+        if b == '&' {
+            r.reference(d)?
+            continue
+        }
+        if b == 13 && r.at + 1 < d.len() && d[r.at + 1] == 10 { r.at += 1 }
+        r.scratch.push_byte(if is_space(b) { 32 } else { b })
+        r.at += 1
+    }
+    r.at += 1
+    r.keep()?
+}
+
+/// Skips a comment or processing instruction at `at`.
+fn skip_aside(d: [u8], mut at: u64) fails { Malformed, kit.doc.Stop } {
+    if begins(d, at, b"<!--") {
+        let end = std.bytes.find(d, at + 4, d.len(), b"--")
+        if end + 2 >= d.len() || d[end + 2] != '>' { fail Malformed {} }
+        at = end + 3
+        return
+    }
+    if !begins(d, at, b"<?") { fail Malformed {} }
+    at += 2
+    let name = read_name(d, mut at)?
+    if name.len == 3 && (d[at - 3] | 32) == 'x' && (d[at - 2] | 32) == 'm' && (d[at - 1] | 32) == 'l' { fail Malformed {} }
+    if at >= d.len() || !(is_space(d[at]) || begins(d, at, b"?>")) { fail Malformed {} }
+    let end = std.bytes.find(d, at, d.len(), b"?>")
+    if end == d.len() { fail Malformed {} }
+    at = end + 2
+}
+
+fn skip_asides(d: [u8], mut at: u64) fails { Malformed, kit.doc.Stop } {
+    while true {
+        skip_space(d, mut at)
+        if !(begins(d, at, b"<!") || begins(d, at, b"<?")) { return }
+        skip_aside(d, mut at)?
+    }
+}
+
+/// Reads `<?xml ... ?>`. Forms Python might treat differently are refused.
+fn read_declaration(d: [u8], mut at: u64) fails { Malformed, kit.doc.Stop } {
+    if !(begins(d, at, b"<?xml") && at + 5 < d.len() && is_space(d[at + 5])) { return }
+    let end = std.bytes.find(d, at, d.len(), b"?>")
+    if end == d.len() { fail Malformed {} }
+    let body = std.text.from_utf8_slice(d[at + 5..end]) ?? ""
+    let plain = ""
+    let trimmed = body.trim()
+    let bytes: [u8] = trimmed
+    for b in bytes {
+        if is_space(b) { plain.push(" ") } else { std.text.push_byte(mut plain, if b == '\'' { '"' } else { b | (if b >= 'A' && b <= 'Z' { 32 } else { 0 }) }) }
+    }
+    match plain {
+        "version=\"1.0\"" | "version=\"1.0\" encoding=\"utf-8\"" | "version=\"1.0\" standalone=\"yes\"" | "version=\"1.0\" standalone=\"no\""
+        | "version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"" | "version=\"1.0\" encoding=\"utf-8\" standalone=\"no\"" => {}
+        _ => fail kit.cfv.unported("an XML declaration other than version 1.0 in UTF-8"),
+    }
+    at = end + 2
+}
+
+/// Refuses bytes that no XML document may hold.
+fn check_chars(d: [u8]) fails { Malformed } {
+    for i in 0..d.len() {
+        let b = d[i]
+        if b < 32 && b != 10 && b != 13 && b != 9 { fail Malformed {} }
+        if b == 0xef && i + 2 < d.len() && d[i + 1] == 0xbf && d[i + 2] >= 0xbe { fail Malformed {} }
+    }
+}
+
+struct Tree { elems: Vec<Elem>, attrs: Vec<Attr>, open: Vec<u64>, last: Vec<u64>, deepest: u64, count: u64 }
+
+/// Reads a start tag at `r.at` and says whether it stays open.
+fn read_tag(mut r: Reader, mut t: Tree, d: [u8]) -> bool fails { Malformed, kit.doc.Stop } {
+    r.at += 1
+    let tag = read_name(d, mut r.at)?
+    let index = t.elems.len()
+    let from = t.attrs.len()
+    let open = true
+    while true {
+        let gap = r.at
+        skip_space(d, mut r.at)
+        if r.at >= d.len() { fail Malformed {} }
+        if d[r.at] == '>' {
+            r.at += 1
+            break
+        }
+        if begins(d, r.at, b"/>") {
+            r.at += 2
+            open = false
+            break
+        }
+        if gap == r.at { fail Malformed {} }
+        let key = read_name(d, mut r.at)?
+        let name = d[key.at.to_u64()..key.at.to_u64() + key.len.to_u64()]
+        if std.bytes.eq(name, b"xmlns") { fail kit.cfv.unported("XML namespaces") }
+        skip_space(d, mut r.at)
+        if r.at >= d.len() || d[r.at] != '=' { fail Malformed {} }
+        r.at += 1
+        skip_space(d, mut r.at)
+        for k in from..t.attrs.len() {
+            let other = t.attrs[k].key
+            if std.bytes.eq(d[other.at.to_u64()..other.at.to_u64() + other.len.to_u64()], name) { fail Malformed {} }
+        }
+        let value = r.value(d)?
+        t.attrs.push(Attr { key, value })
+    }
+    let depth = t.open.len()
+    if depth > 0 {
+        if t.last[depth - 1] != 0 { t.elems[t.last[depth - 1]].next = index.to_u32() }
+        t.last[depth - 1] = index
+    }
+    t.elems.push(Elem { tag, text: NONE, attrs: from.to_u32(), attrs_end: t.attrs.len().to_u32(), next: 0, end: (index + 1).to_u32() })
+    t.deepest = std.num.max(t.deepest, depth + 1)
+    if open {
+        t.open.push(index)
+        t.last.push(0)
+    }
+    open
+}
+
+/// Reads character data up to the next tag. Only the text before an element's first child counts.
+fn read_text(mut r: Reader, d: [u8]) -> Span fails { Malformed, kit.doc.Stop } {
+    let from = r.at
+    let end = std.bytes.find_byte(d, from, d.len(), '<')
+    let plain = from
+    while plain < end && d[plain] != '&' && d[plain] != 13 && d[plain] != ']' { plain += 1 }
+    if plain == end && end + 1 < d.len() && d[end + 1] != '!' && d[end + 1] != '?' {
+        r.at = end
+        return if end == from { NONE } else { span(from, end) }
+    }
+    while true {
+        if r.at >= d.len() { fail Malformed {} }
+        let b = d[r.at]
+        if b == '<' {
+            if begins(d, r.at, b"<![CDATA[") {
+                let stop = std.bytes.find(d, r.at + 9, d.len(), b"]]>")
+                if stop == d.len() { fail Malformed {} }
+                for k in r.at + 9..stop { push_line(mut r.scratch, d, k) }
+                r.at = stop + 3
+                continue
+            }
+            if begins(d, r.at, b"<!") || begins(d, r.at, b"<?") {
+                skip_aside(d, mut r.at)?
+                continue
+            }
+            break
+        }
+        if b == '&' {
+            r.reference(d)?
+            continue
+        }
+        if begins(d, r.at, b"]]>") { fail Malformed {} }
+        push_line(mut r.scratch, d, r.at)
+        r.at += 1
+    }
+    r.keep()?
+}
+
+/// Copies one byte, turning every kind of line break into a line feed.
+fn push_line(mut out: std.bytes.Bytes, d: [u8], k: u64) {
+    if d[k] != 13 { out.push_byte(d[k]) } else if !(k + 1 < d.len() && d[k + 1] == 10) { out.push_byte(10) }
+}
+
+/// Parses one document as strictly as Python's parser does. A document type declaration must
+/// have been refused before.
+pub fn parse(d: [u8]) -> Xml fails { Malformed, kit.doc.Stop } {
+    if begins(d, 0, b"\xff\xfe") || begins(d, 0, b"\xfe\xff") || (d.len() > 1 && (d[0] == 0 || d[1] == 0)) {
+        fail kit.cfv.unported("XML that is not in UTF-8")
+    }
+    let at: u64 = if begins(d, 0, b"\xef\xbb\xbf") { 3 } else { 0 }
+    read_declaration(d, mut at)?
+    check_chars(d)?
+    let pool = std.text.from_utf8_slice(d) catch { _ => fail Malformed {} }
+    let r = Reader { at, pool: move pool, scratch: std.bytes.Bytes.new() }
+    skip_asides(d, mut r.at)?
+    if r.at >= d.len() || d[r.at] != '<' { fail Malformed {} }
+    let t = Tree { elems: [], attrs: [], open: [], last: [], deepest: 0, count: 0 }
+    let started = read_tag(mut r, mut t, d)?
+    while started && t.open.len() > 0 {
+        let depth = t.open.len() - 1
+        let text = read_text(mut r, d)?
+        if t.last[depth] == 0 { t.elems[t.open[depth]].text = text }
+        if begins(d, r.at, b"</") {
+            r.at += 2
+            let name = read_name(d, mut r.at)?
+            let tag = t.elems[t.open[depth]].tag
+            if !std.bytes.eq(d[name.at.to_u64()..name.at.to_u64() + name.len.to_u64()], d[tag.at.to_u64()..tag.at.to_u64() + tag.len.to_u64()]) { fail Malformed {} }
+            skip_space(d, mut r.at)
+            if r.at >= d.len() || d[r.at] != '>' { fail Malformed {} }
+            r.at += 1
+            t.elems[t.open[depth]].end = t.elems.len().to_u32()
+            t.open.truncate(depth)
+            t.last.truncate(depth)
+            continue
+        }
+        let _ = read_tag(mut r, mut t, d)?
+    }
+    skip_asides(d, mut r.at)?
+    if r.at != d.len() { fail Malformed {} }
+    Xml { pool: move r.pool, elems: move t.elems, attrs: move t.attrs, deepest: t.deepest }
+}
+
+test "text and attributes are decoded" {
+    let parsed: Option<Xml> = try parse(b"<?xml version='1.0' encoding='utf-8'?><a k='1&#10;2\n3'>x&lt;<!-- c -->y\r\n<b/>tail<b n=\"2\"/></a>")
+    let .Some(x) = parsed else { assert false }
+    assert x.elems.len() == 3
+    assert x.text(0).eq("x<y\n")
+    assert x.get(0, "k").eq("1\n2 3")
+    assert x.children(0, "b").len() == 2
+}
+
+test "broken markup is refused" {
+    for text in ["", "<a>", "<a></b>", "<a/><b/>", "<a b=1/>", "<a b='1' b='2'/>", "<a b='1'c='2'/>", "<a>&x;</a>", "<a>]]></a>", "<a><!-- -- --></a>", " <?xml version='1.0'?><a/>", "<a>\u{1}</a>", "x<a/>"] {
+        let parsed: Option<Xml> = try parse(text)
+        assert parsed.is_none()
+    }
+}
+
+/// A placeholder that owns nothing.
+fn Xml.keep(mut x: Xml, s: str) -> Span {
+    let from = x.pool.len()
+    x.pool.push(s)
+    span(from, x.pool.len())
+}
+
+/// Adds an element after everything else, which leaves it inside whatever `Xml.close` ends later.
+pub fn Xml.open(mut x: Xml, tag: str, attributes: Vec<(str, str)>) -> u64 {
+    let first = x.attrs.len().to_u32()
+    for item in attributes {
+        let key = x.keep(item.0)
+        let value = x.keep(item.1)
+        x.attrs.push(Attr { key, value })
+    }
+    let name = x.keep(tag)
+    x.elems.push(Elem { tag: name, text: NONE, attrs: first, attrs_end: x.attrs.len().to_u32(), next: 0, end: 0 })
+    x.elems.len() - 1
+}
+
+pub fn Xml.close(mut x: Xml, i: u64) { x.elems[i].end = x.elems.len().to_u32() }
+
+/// Copies everything below `from` to the end of the tree.
+pub fn Xml.copy_below(mut x: Xml, from: u64) {
+    let shift = (x.elems.len() - from - 1).to_u32()
+    for k in from + 1..x.elems[from].end.to_u64() {
+        let e = x.elems[k]
+        e.end += shift
+        if e.next > 0 { e.next += shift }
+        x.elems.push(e)
+    }
+}
+
+/// Makes `next` the sibling after the last child of `parent`.
+pub fn Xml.link_last(mut x: Xml, parent: u64, next: u64) {
+    let at = x.first(parent)
+    let last: u64 = 0
+    while at is .Some(k) {
+        last = k
+        at = x.next(k)
+    }
+    if last > 0 { x.elems[last].next = next.to_u32() }
+}
+
+pub fn empty() -> Xml { Xml { pool: "", elems: [], attrs: [], deepest: 0 } }

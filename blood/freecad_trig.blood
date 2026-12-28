@@ -1,0 +1,132 @@
+namespace kit.freecad
+
+// Python calls the C library's sine and cosine, whose last digit is not always the nearest one.
+// These follow the C library's own steps (glibc on a processor with fused multiply-add) to give
+// that same digit. Angles beyond 1e8 take a different path there and are not covered.
+
+struct Exact { hi: f64, lo: f64 }
+
+fn exact_sum(a: f64, b: f64) -> Exact {
+    let s = a + b
+    let t = s - a
+    Exact { hi: s, lo: (a - (s - t)) + (b - t) }
+}
+
+fn halves(a: f64) -> Exact {
+    let c = 134217729.0 * a
+    let hi = c - (c - a)
+    Exact { hi, lo: a - hi }
+}
+
+fn exact_product(a: f64, b: f64) -> Exact {
+    let p = a * b
+    let x = halves(a)
+    let y = halves(b)
+    Exact { hi: p, lo: ((x.hi * y.hi - p) + x.hi * y.lo + x.lo * y.hi) + x.lo * y.lo }
+}
+
+/// `a * b + c` rounded once. The inner sum is rounded to an odd last bit, so that the outer one
+/// cannot round twice.
+fn fused(a: f64, b: f64, c: f64) -> f64 {
+    let p = exact_product(a, b)
+    let low = exact_sum(c, p.lo)
+    let high = exact_sum(p.hi, low.hi)
+    let rest = exact_sum(high.lo, low.lo)
+    let tail = rest.hi
+    let bits = tail.to_bits()
+    if rest.lo != 0.0 && bits & 1 == 0 { tail = std.f64.from_bits(if (rest.lo > 0.0) == (tail > 0.0) { bits + 1 } else { bits - 1 }) }
+    high.hi + tail
+}
+
+const TABLE_STEP: f64 = 52776558133248.0
+const HALF_PI: f64 = 1.5707963267948966
+const HALF_PI_REST: f64 = 6.123233995736766e-17
+
+fn odd_part(square: f64) -> f64 { fused(0.008333332142857223, square, -0.16666666666666488) }
+
+fn even_part(square: f64) -> f64 { fused(fused(0.001388888740079376, square, -0.04166666666666644), square, 0.5) * square }
+
+/// The sine of `x + rest`, for `x` within a quarter turn.
+fn near_sin(x: f64, rest: f64) -> f64 {
+    let a = x.abs()
+    if a < 0.126 {
+        let square = x * x
+        let p = fused(-2.5022014848318398e-8, square, 2.755729806860771e-6)
+        p = fused(fused(fused(p, square, -0.00019841269834414642), square, 0.008333333333332329), square, -0.16666666666666666)
+        return fused(square, fused(p, x, -(rest * 0.5)), rest) + x
+    }
+    let d = if x <= 0.0 { -rest } else { rest }
+    let step = (a + TABLE_STEP) - TABLE_STEP
+    let k = (step * 128.0).to_u64() * 4
+    let w = a - step
+    let square = w * w
+    let s = fused(w * square, odd_part(square), d) + w
+    let c = fused(w, d, even_part(square))
+    let v = fused(s, SINES[k + 2], fused(-c, SINES[k], fused(SINES[k + 3], s, SINES[k + 1]))) + SINES[k]
+    if x < 0.0 { -v } else { v }
+}
+
+/// The cosine of `x + rest`, for `x` within a quarter turn.
+fn near_cos(x: f64, rest: f64) -> f64 {
+    let a = x.abs()
+    let step = (a + TABLE_STEP) - TABLE_STEP
+    let k = (step * 128.0).to_u64() * 4
+    let w = a - step + (if x < 0.0 { -rest } else { rest })
+    let square = w * w
+    let s = fused(w * square, odd_part(square), w)
+    fused(-s, SINES[k], fused(-even_part(square), SINES[k + 2], fused(-SINES[k + 1], s, SINES[k + 3]))) + SINES[k + 2]
+}
+
+fn past_first_quarter(x: f64, quarters: u64) -> f64 {
+    let t = fused(x, 0.6366197723675814, 6755399441055744.0)
+    let n = t - 6755399441055744.0
+    let y = fused(1.3909067564377153e-8, n, fused(-1.5707963407039642, n, x))
+    let b = fused(-n, -4.97899623147991e-17, y)
+    let d = fused(4.97899623147991e-17, n, y - b)
+    let a = fused(-n, -1.9034889620193266e-25, b)
+    d = fused(-n, -1.9034889620193266e-25, b - a) + d
+    let turn = quarters + (t.to_bits() & 3)
+    let v = if turn & 1 == 1 { near_cos(a, d) } else { near_sin(a, d) }
+    if turn & 2 == 2 { -v } else { v }
+}
+
+fn high_word(x: f64) -> u64 { x.abs().to_bits() >> 32 }
+
+fn is_covered(x: f64) -> bool { high_word(x) < 0x4199_21fb }
+
+fn c_sin(x: f64) -> f64 {
+    let size = high_word(x)
+    if size < 0x3e50_0000 { return x }
+    if size < 0x3feb_6000 { return near_sin(x, 0.0) }
+    if size < 0x4003_68fd {
+        let v = near_cos(HALF_PI - x.abs(), HALF_PI_REST)
+        return if x < 0.0 { -v } else { v }
+    }
+    past_first_quarter(x, 0)
+}
+
+fn c_cos(x: f64) -> f64 {
+    let size = high_word(x)
+    if size < 0x3e40_0000 { return 1.0 }
+    if size < 0x3feb_6000 { return near_cos(x, 0.0) }
+    if size < 0x4003_68fd {
+        let y = HALF_PI - x.abs()
+        let a = y + HALF_PI_REST
+        return near_sin(a, (y - a) + HALF_PI_REST)
+    }
+    past_first_quarter(x, 1)
+}
+
+fn is_same(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() }
+
+test "sine and cosine end in the C library's digit" {
+    assert is_same(c_sin(0.05), 0.04997916927067833) && is_same(c_cos(0.05), 0.9987502603949663)
+    assert is_same(c_sin(-0.3), -0.29552020666133955) && is_same(c_cos(-0.3), 0.955336489125606)
+    assert is_same(c_sin(0.8364758765094592), 0.7422862793932641) && is_same(c_cos(0.8364758765094592), 0.6700828899654916)
+    assert is_same(c_sin(1.2), 0.9320390859672263) && is_same(c_cos(1.2), 0.3623577544766736)
+    assert is_same(c_sin(2.0), 0.9092974268256817) && is_same(c_cos(2.0), -0.4161468365471424)
+    assert is_same(c_sin(-2.3), -0.7457052121767203) && is_same(c_cos(-2.3), -0.6662760212798241)
+    assert is_same(c_sin(3.5), -0.35078322768961984) && is_same(c_cos(3.5), -0.9364566872907963)
+    assert is_same(c_sin(-100.25), 0.2772828564548513) && is_same(c_cos(-100.25), 0.9607883312760612)
+    assert is_same(c_sin(99999999.5), 0.9918062563530962) && is_same(c_cos(99999999.5), 0.12775112468724714)
+}
