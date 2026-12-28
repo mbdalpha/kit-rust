@@ -73,6 +73,8 @@ def IsSpecClean(
     Pending = [
         PathText for PathText, KeyText in FileKeys.items() if KeyText not in Known
     ]
+    if SpecInfo.Unit == "Imports" and 2 * len(Pending) > len(FileKeys):
+        Pending = list(FileKeys)
     Result = RunUnit(
         RootPath, SpecInfo, Pending, len(Pending) == len(FileKeys), Workers
     )

@@ -35,18 +35,32 @@ KRepoChecks = (
     CheckSpec("BinaryGuard", ("bash", "tests/Policy/BinaryGuard.sh")),
     CheckSpec("Paths", ("python", "-m", "tools.Policy.CheckPaths")),
     CheckSpec("Standards", (*KStep, "SteeringSync")),
-    CheckSpec("Imports", (*KStep, "ExplicitImports")),
-    CheckSpec("Pins", (*KStep, "WorkflowPins")),
     CheckSpec(
-        "Zizmor",
-        ("zizmor", "--offline", "--pedantic", ".github/workflows"),
-        Roots=(".github/",),
-        Guards=KSettings,
+        "Imports",
+        (*KStep, "ExplicitImports"),
+        Suffixes=(".py",),
+        Guards=(*KSettings, ".github/workflows/ExplicitImports.yml"),
     ),
     CheckSpec(
         "Ruff",
         ("python", "-m", "ruff", "check", "--no-cache", "."),
         Suffixes=(*KPython, ".ipynb", ".toml", ".gitignore"),
+        Guards=KSettings,
+    ),
+)
+
+# workflow rules read one folder so source edits never repeat them
+KWorkflowChecks = (
+    CheckSpec(
+        "Pins",
+        (*KStep, "WorkflowPins"),
+        Roots=(".github/workflows/",),
+        Guards=KSettings,
+    ),
+    CheckSpec(
+        "Zizmor",
+        ("zizmor", "--offline", "--pedantic", ".github/workflows"),
+        Roots=(".github/",),
         Guards=KSettings,
     ),
 )
@@ -149,6 +163,7 @@ KDeepChecks = (
 # one list keeps the default run complete when a group gains an entry
 KChecks = (
     *KRepoChecks,
+    *KWorkflowChecks,
     *KRuleChecks,
     *KSteeringChecks,
     *KScanChecks,
