@@ -1,0 +1,232 @@
+namespace kit.model
+
+/// What the active configuration and its ancestors change for plane axes.
+struct AxisView {
+    configurations: Vec<u32>
+    suppressed: Vec<u32>
+    /// Parameter ids with their configured values. A value of `NULL` was set twice in one configuration.
+    changed: Vec<(u32, u32)>
+    error: str
+}
+
+fn no_view(error: str) -> AxisView { AxisView { configurations: [], suppressed: [], changed: [], error: error.clone() } }
+
+fn Model.axis_view(m: Model, document: u32, ids: Ids) -> AxisView fails { kit.doc.Stop } {
+    let all = m.items(document, kit.schema.N_CONFIGURATIONS)?
+    let active: Vec<u32> = []
+    for item in all { if m.truth(m.get(item, kit.schema.N_ACTIVE)?) { active.push(item) } }
+    if active.len() == 0 { return no_view("") }
+    if active.len() != 1 || ids.of(G_CONFIGURATIONS).count != all.len() { return no_view("requires an unambiguous active configuration") }
+    let chain: Vec<u32> = []
+    let seen: Vec<u32> = []
+    let current = active[0]
+    while true {
+        let id = m.get(current, kit.schema.N_ID)?
+        if m.has(seen, id) { return no_view("active configuration inheritance contains a cycle") }
+        chain.push(current)
+        seen.push(id)
+        let parent = m.get(current, kit.schema.N_PARENT_ID)?
+        if parent == NULL { break }
+        let next: Option<u32> = ids.of(G_CONFIGURATIONS).find(m, parent)?
+        if next is .Some(node) { current = node } else { return no_view("active configuration inheritance has a missing parent") }
+    }
+    let view = no_view("")
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let own: Vec<(u32, u32)> = []
+        for change in m.each(m.get(chain[i], kit.schema.N_OVERRIDES)?, false)? {
+            m.set_change(mut own, m.get(change, kit.schema.N_PARAMETER_ID)?, m.get(change, kit.schema.N_VALUE)?, true)
+        }
+        for pair in own { m.set_change(mut view.changed, pair.0, pair.1, false) }
+    }
+    for item in chain { for id in m.each(m.get(item, kit.schema.N_SUPPRESSED_FEATURE_IDS)?, false)? { view.suppressed.push(id) } }
+    view.configurations = move seen
+    move view
+}
+
+fn Model.set_change(m: Model, mut list: Vec<(u32, u32)>, id: u32, value: u32, once: bool) {
+    for i in 0..list.len() {
+        if m.same(list[i].0, id) {
+            list[i] = (id, if once { NULL } else { value })
+            return
+        }
+    }
+    list.push((id, value))
+}
+
+fn Model.axis_planes(m: Model, s: Scope, step: u32, picks: [u32]) -> [u32; 2] fails { kit.doc.Stop } {
+    if !m.field_equals(step, kit.schema.N_SELECTION_IDS, picks)? { fail value_error("has inconsistent ordered selection roles") }
+    let planes: Vec<u32> = []
+    for id in picks {
+        let found: Option<u32> = s.ids.of(G_SELECTIONS).find(m, id)?
+        let element = NULL
+        if found is .Some(node) {
+            let path = m.get(node, kit.schema.N_PATH)?
+            if m.cell(path).tag == .Tuple && m.cell(path).size == 1 { element = m.links_of(path)[0] }
+        }
+        let good = m.is_record(element, kit.schema.T_SELECTION_PATH_ELEMENT)
+        if good {
+            good = m.field_is(element, kit.schema.N_ENTITY_KIND, "support_plane")? && m.field_is(element, kit.schema.N_SUBELEMENT, "")?
+                && m.all_ink([m.get(element, kit.schema.N_ENTITY_ID)?])
+        }
+        if !good { fail value_error("requires a direct support plane selection") }
+        let plane: Option<u32> = s.ids.of(G_PLANES).find(m, m.get(element, kit.schema.N_ENTITY_ID)?)?
+        if plane is .Some(node) { planes.push(node) } else { fail value_error("selects a missing support plane") }
+    }
+    if m.same(m.get(planes[0], kit.schema.N_ID)?, m.get(planes[1], kit.schema.N_ID)?) { fail value_error("must select two distinct support planes") }
+    [planes[0], planes[1]]
+}
+
+fn Model.axis_frame(m: Model, plane: u32) -> Frame fails { kit.doc.Stop } {
+    m.ext_frame(m.get(plane, kit.schema.N_TRANSFORM)?) catch { e => fail instead(move e, "plane axis supports require finite orthonormal right handed frames") }
+}
+
+fn Model.solve_axis(m: Model, s: Scope, step: u32, d: u32) fails { kit.doc.Stop } {
+    if !m.field_is(step, kit.schema.N_KIND, "reference")? || !m.field_null(step, kit.schema.N_SKETCH_ID)? || !m.field_null(step, kit.schema.N_OPERATION)? {
+        fail value_error("requires a reference feature with plane selections")
+    }
+    let picks = [m.get(d, kit.schema.NP_FIRST_PLANE_SELECTION_ID)?, m.get(d, kit.schema.NP_SECOND_PLANE_SELECTION_ID)?]
+    let planes = m.axis_planes(s, step, picks)?
+    let first = m.axis_frame(planes[0])?
+    let second = m.axis_frame(planes[1])?
+    if !m.is_record(d, kit.schema.T_BOUND_PLANE_AXIS) {
+        if m.truth(m.get(step, kit.schema.N_PARAMETER_IDS)?) { fail value_error("snapshot extent requires only its two plane selections") }
+        let line = plane_line(first, second)?
+        let span = m.axis_line(m.get(d, kit.schema.NP_START_MM)?, m.get(d, kit.schema.NP_END_MM)?)?
+        return check_fit(span, line, true)?
+    }
+    if s.axis is .Some(view) {
+        if view.error != "" { fail value_error(view.error) }
+        let stations = m.axis_extents(s, step, d, view)?
+        let hidden = m.truth(m.get(step, kit.schema.N_SUPPRESSED)?) || m.has(view.suppressed, m.get(step, kit.schema.N_ID)?)
+        if !hidden {
+            for state in m.each(m.get(step, kit.schema.N_CONFIGURATION_STATES)?, false)? {
+                if m.truth(m.get(state, kit.schema.N_SUPPRESSED)?) && m.has(view.configurations, m.get(state, kit.schema.N_CONFIGURATION_ID)?) { hidden = true }
+            }
+        }
+        if hidden { return }
+        let line = plane_line(first, second)?
+        let span = stations[1] - stations[0]
+        if !std.f64.is_finite(span) || span == 0.0 { fail value_error("plane axis requires distinct endpoints with a finite span") }
+        check_fit(span_between(point_on(line, stations[0])?, point_on(line, stations[1])?)?, line, false)?
+    }
+}
+
+fn point_on(line: Line, station: f64) -> [f64; 3] fails { kit.doc.Stop } {
+    let p = [line.origin[0] + line.direction[0] * station, line.origin[1] + line.direction[1] * station, line.origin[2] + line.direction[2] * station]
+    for x in p { if !std.f64.is_finite(x) { fail kit.doc.Stop.Unported { why: "a plane axis that ends past the largest float" } } }
+    p
+}
+
+fn span_between(a: [f64; 3], b: [f64; 3]) -> AxisLine fails { kit.doc.Stop } {
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let length = hypot(d[0], d[1], d[2])
+    if !std.f64.is_finite(length) || length <= 0.0 { fail value_error("plane axis requires distinct endpoints with a finite span") }
+    AxisLine { start: a, end: b, direction: [d[0] / length, d[1] / length, d[2] / length] }
+}
+
+fn Model.axis_extents(m: Model, s: Scope, step: u32, d: u32, view: AxisView) -> [f64; 2] fails { kit.doc.Stop } {
+    let ids = [m.get(d, kit.schema.NP_START_PARAMETER_ID)?, m.get(d, kit.schema.NP_END_PARAMETER_ID)?]
+    if !m.field_equals(step, kit.schema.N_PARAMETER_IDS, ids)? { fail value_error("has inconsistent ordered extent parameter roles") }
+    let extents: Vec<f64> = []
+    for id in ids {
+        let found: Option<u32> = s.ids.of(G_PARAMETERS).find(m, id)?
+        if found.is_none() || !m.field_is(found ?? 0, kit.schema.N_ROLE, "driving")? { fail value_error("requires editable driving length parameters for its extents") }
+        let changed: Option<u32> = .None
+        for pair in view.changed { if m.same(pair.0, id) { changed = .Some(pair.1) } }
+        if changed is .Some(value) { if value == NULL { fail value_error("has ambiguous configured extent ${m.shown(id)?}") } }
+        let why = "requires owned finite length parameters for its extents"
+        let length = m.control_of(step, id, found, .None, false) catch { e => fail instead(move e, why) }
+        if changed.is_some() { length = m.control_of(step, id, found, changed, false) catch { e => fail instead(move e, why) } }
+        extents.push(length)
+    }
+    [extents[0], extents[1]]
+}
+
+struct Line { origin: [f64; 3], direction: [f64; 3] }
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+fn check_fit(span: AxisLine, line: Line, turn: bool) fails { kit.doc.Stop } {
+    if turn {
+        let c = cross(span.direction, line.direction)
+        if hypot(c[0], c[1], c[2]) > 1e-9 { fail value_error("plane axis direction differs from the support plane intersection") }
+    }
+    for p in [span.start, span.end] {
+        let c = cross([p[0] - line.origin[0], p[1] - line.origin[1], p[2] - line.origin[2]], line.direction)
+        let away = hypot(c[0], c[1], c[2])
+        if !(away <= 1e-8) { fail value_error("plane axis endpoints are outside the support plane intersection") }
+    }
+}
+
+/// A finite float times 2**1074, which is always an integer.
+fn exact(x: f64) -> std.bigint.BigInt {
+    let bits = x.to_bits()
+    let power = (bits >> 52) & 2047
+    let low = bits & 4503599627370495
+    let n = if power == 0 { std.bigint.BigInt.from_u64(low) } else { std.bigint.BigInt.from_u64(low | 4503599627370496).shl(power - 1) }
+    if (bits >> 63) == 1 { n.neg() } else { move n }
+}
+
+fn exact_cross(a: Vec<std.bigint.BigInt>, b: Vec<std.bigint.BigInt>) -> Vec<std.bigint.BigInt> {
+    [
+        a[1].mul(b[2]).sub(a[2].mul(b[1])),
+        a[2].mul(b[0]).sub(a[0].mul(b[2])),
+        a[0].mul(b[1]).sub(a[1].mul(b[0])),
+    ]
+}
+
+/// The nearest float to a fraction with a positive denominator, as Python's `float(Fraction)` gives it.
+fn quotient(n: std.bigint.BigInt, d: std.bigint.BigInt) -> f64 fails { kit.doc.Stop } {
+    if n.is_zero() { return 0.0 }
+    let size = n.bit_len().to_i64() - d.bit_len().to_i64()
+    if size > 1025 { fail value_error("plane axis intersection requires a finite model origin") }
+    if size < -1000 { fail kit.doc.Stop.Unported { why: "a plane axis with a coordinate near the smallest float" } }
+    // 66 bits and one for what is left over round only once.
+    let shift = 66 - size
+    let top = if shift >= 0 { n.abs().shl(shift.to_u64()) } else { n.abs() }
+    let bottom = if shift >= 0 { d.clone() } else { d.shl((-shift).to_u64()) }
+    let parts = top.div_rem(bottom) catch { _ => fail crash("a division by zero") }
+    let whole = parts.0.shl(1)
+    if !parts.1.is_zero() { whole = whole.bit_or(std.bigint.BigInt.one()) }
+    let x = whole.to_f64()
+    let left = shift + 1
+    while left > 0 {
+        let some = std.num.min(left, 1000)
+        x = x / std.f64.from_bits((1023 + some).to_u64() << 52)
+        left -= some
+    }
+    if left < 0 { x = x * std.f64.from_bits((1023 - left).to_u64() << 52) }
+    if !std.f64.is_finite(x) { fail value_error("plane axis intersection requires a finite model origin") }
+    if n.is_neg() { -x } else { x }
+}
+
+/// Where two planes meet. Python works this out with exact fractions, and so does this.
+fn plane_line(first: Frame, second: Frame) -> Line fails { kit.doc.Stop } {
+    let a: Vec<std.bigint.BigInt> = []
+    let b: Vec<std.bigint.BigInt> = []
+    for i in 0..3u64 {
+        a.push(exact(first.normal[i]))
+        b.push(exact(second.normal[i]))
+    }
+    // Each product adds another factor of 2**1074.
+    let c = exact_cross(a, b)
+    let one = std.bigint.BigInt.one()
+    let square = one.shl(2148)
+    let turn: Vec<f64> = []
+    for item in c { turn.push(quotient(item, square)?) }
+    let length = hypot(turn[0], turn[1], turn[2])
+    if length <= 1e-9 { fail value_error("plane axis support planes must define a unique intersection") }
+    let apart = std.bigint.BigInt.zero()
+    let sum = std.bigint.BigInt.zero()
+    for i in 0..3u64 {
+        apart = apart.add(b[i].mul(exact(second.origin[i]).sub(exact(first.origin[i]))))
+        sum = sum.add(c[i].mul(c[i]))
+    }
+    let side = exact_cross(c, a)
+    let bottom = sum.shl(1074)
+    let origin: Vec<f64> = []
+    for i in 0..3u64 { origin.push(quotient(exact(first.origin[i]).mul(sum).add(side[i].mul(apart)), bottom)?) }
+    Line { origin: [origin[0], origin[1], origin[2]], direction: [turn[0] / length, turn[1] / length, turn[2] / length] }
+}

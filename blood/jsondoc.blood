@@ -2,11 +2,15 @@ namespace kit.jsondoc
 
 /// How sure the interchange JSON reader is that it can read `data`, from 0 to 1.
 pub fn confidence(path: str, data: [u8]) -> f64 fails { kit.doc.Stop } {
-    if kit.product.lower(path).ends_with(".json") || std.bytes.find(data, 0, std.num.min(data.len(), 65536), b"$type") < std.num.min(data.len(), 65536) { fail kit.cfv.unported("interchange JSON files") }
-    0.0
+    let end = std.num.min(data.len(), 4096)
+    let head = data[0..end]
+    if std.bytes.find(head, 0, end, b"\"$type\"") < end && std.bytes.find(head, 0, end, b"\"CadDocument\"") < end { return 1.0 }
+    if kit.product.lower(path).ends_with(".json") { 0.5 } else { 0.0 }
 }
 
-pub fn read(_path: str, move _data: Vec<u8>, _options: kit.doc.ReadOptions) -> kit.doc.Doc
-    needs { std.sys.Fs, std.tasks.Tasks } fails { kit.doc.Stop } {
-    fail kit.cfv.unported("interchange JSON files")
+/// Reads interchange JSON as `JsonAdapter.read` does.
+pub fn read(move data: Vec<u8>, options: kit.doc.ReadOptions) -> kit.model.Model fails { kit.doc.Stop } {
+    let m = kit.model.load(kit.model.read_text(move data)?)?
+    m.accept(options)?
+    move m
 }

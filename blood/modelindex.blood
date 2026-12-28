@@ -1,0 +1,74 @@
+namespace kit.model
+
+/// Finds a node by the value of another, as a Python dict or set does. Text is hashed; other keys are compared in turn.
+/// `slots` holds an entry number plus one, or 0. An entry is a key node and its value.
+/// `is_dict` says which of the two Python uses, because their errors differ.
+pub struct Index { slots: Vec<u32>, entries: Vec<Entry>, others: Vec<u32>, count: u64 = 0, is_dict: bool = false }
+
+@derive(Copy)
+struct Entry { key: u32, value: u32 }
+
+pub fn Index.new() -> Index { Index { slots: [], entries: [], others: [] } }
+
+/// The slot of a text key: where it is, or the free slot where it belongs.
+fn Index.seek(x: Index, m: Model, text: [u8]) -> u64 {
+    let mask = x.slots.len() - 1
+    let at = std.hash.wyhash(text, 0) & mask
+    while x.slots[at] != 0 {
+        if m.text(x.entries[x.slots[at].to_u64() - 1].key) == text { break }
+        at = (at + 1) & mask
+    }
+    at
+}
+
+fn Index.grow(mut x: Index, m: Model) {
+    let size = std.num.max(16, x.slots.len() * 2)
+    x.slots = Vec.filled(size, 0)
+    for i in 0..x.entries.len() {
+        if !m.is_text(x.entries[i].key) { continue }
+        let at = x.seek(m, m.text(x.entries[i].key))
+        x.slots[at] = (i + 1).to_u32()
+    }
+}
+
+/// Adds a key, or gives a known key a new value. Returns whether the key is new.
+pub fn Index.add(mut x: Index, m: Model, key: u32, value: u32) -> bool fails { kit.doc.Stop } {
+    if m.is_text(key) {
+        if (x.entries.len() + 1) * 2 > x.slots.len() { x.grow(m) }
+        let at = x.seek(m, m.text(key))
+        if x.slots[at] != 0 {
+            x.entries[x.slots[at].to_u64() - 1].value = value
+            return false
+        }
+        x.slots[at] = (x.entries.len() + 1).to_u32()
+    } else {
+        m.check_hash(key, x.is_dict)?
+        for i in x.others {
+            if m.same(x.entries[i.to_u64()].key, key) {
+                x.entries[i.to_u64()].value = value
+                return false
+            }
+        }
+        x.others.push(x.entries.len().to_u32())
+    }
+    x.entries.push(Entry { key, value })
+    x.count += 1
+    true
+}
+
+pub fn Index.find(x: Index, m: Model, key: u32) -> Option<u32> fails { kit.doc.Stop } {
+    if m.is_text(key) {
+        if x.slots.len() == 0 { return .None }
+        let at = x.seek(m, m.text(key))
+        return if x.slots[at] == 0 { .None } else { .Some(x.entries[x.slots[at].to_u64() - 1].value) }
+    }
+    // Python looks for a set in another set by its contents, but no dict can be asked for one.
+    if x.is_dict || m.cell(key).tag != .Set { m.check_hash(key, x.is_dict)? }
+    for i in x.others { if m.same(x.entries[i.to_u64()].key, key) { return .Some(x.entries[i.to_u64()].value) } }
+    .None
+}
+
+pub fn Index.has(x: Index, m: Model, key: u32) -> bool fails { kit.doc.Stop } {
+    let found: Option<u32> = x.find(m, key)?
+    found.is_some()
+}

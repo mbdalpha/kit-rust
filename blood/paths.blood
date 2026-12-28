@@ -1,0 +1,277 @@
+namespace kit.paths
+
+extern service Files {
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+}
+
+const ENOENT: i32 = 2
+const EEXIST: i32 = 17
+
+/// The error class and text that Python gives a failed system call.
+fn os_error(code: i32, path: str) -> kit.doc.Stop { described(code, kit.pytext.repr_printable(path)) }
+
+fn described(code: i32, shown: str) -> kit.doc.Stop {
+    let known: Option<(str, str)> = match code {
+        1 => .Some(("PermissionError", "Operation not permitted")),
+        2 => .Some(("FileNotFoundError", "No such file or directory")),
+        5 => .Some(("OSError", "Input/output error")),
+        13 => .Some(("PermissionError", "Permission denied")),
+        16 => .Some(("OSError", "Device or resource busy")),
+        17 => .Some(("FileExistsError", "File exists")),
+        18 => .Some(("OSError", "Invalid cross-device link")),
+        20 => .Some(("NotADirectoryError", "Not a directory")),
+        21 => .Some(("IsADirectoryError", "Is a directory")),
+        22 => .Some(("OSError", "Invalid argument")),
+        24 => .Some(("OSError", "Too many open files")),
+        27 => .Some(("OSError", "File too large")),
+        28 => .Some(("OSError", "No space left on device")),
+        30 => .Some(("OSError", "Read-only file system")),
+        36 => .Some(("OSError", "File name too long")),
+        39 => .Some(("OSError", "Directory not empty")),
+        40 => .Some(("OSError", "Too many levels of symbolic links")),
+        _ => .None,
+    }
+    if known is .Some(item) { return kit.doc.Stop.Failed { kind: item.0.clone(), message: "[Errno ${code}] ${item.1}: ${shown}" } }
+    kit.doc.Stop.Unported { why: "a file system error with number ${code}" }
+}
+
+/// A path as `pathlib` spells it: single slashes, and no `.` components.
+pub fn normal(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if path.starts_with("/") { out.push_str(if path.starts_with("//") && !path.starts_with("///") { "//" } else { "/" }) }
+    let first = true
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push_byte(47) }
+        out.push_str(part)
+        first = false
+    }
+    if out.is_empty() { return "." }
+    kit.model.owned(out)
+}
+
+/// `Path.expanduser`. Python looks up other accounts, which this does not.
+pub fn expand(path: str) -> str needs { std.sys.Env } fails { kit.doc.Stop } {
+    let plain = normal(path)
+    if !plain.starts_with("~") { return plain }
+    let cut = plain.find("/") ?? plain.len()
+    if cut > 1 { fail kit.doc.Stop.Unported { why: "a path in the home folder of a named account" } }
+    let home = home_folder()?
+    normal("${home}/${plain[1..plain.len()]}")
+}
+
+pub fn home_folder() -> str needs { std.sys.Env } fails { kit.doc.Stop } {
+    let home: Option<str> = std.sys.Env.var("HOME")
+    if home is .Some(folder) {
+        // Python keeps a home that is not absolute, and refuses one that starts with a tilde.
+        if folder != "" && !folder.starts_with("~") { return normal(folder) }
+    }
+    fail kit.doc.Stop.Unported { why: "a home folder that the environment does not name" }
+}
+
+pub fn working_folder() -> str needs { std.sys.FsSys } fails { kit.doc.Stop } {
+    std.sys.cwd() catch { _ => fail kit.doc.Stop.Unported { why: "a working folder that cannot be read" } }
+}
+
+/// `os.path.abspath`: absolute, with `..` removed by spelling alone.
+pub fn absolute(path: str) -> str needs { std.sys.FsSys } fails { kit.doc.Stop } {
+    let whole = if path.starts_with("/") { path.clone() } else { "${working_folder()?}/${path}" }
+    let parts: Vec<str> = []
+    for part in whole.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { let _ = parts.try_pop() } else { parts.push(part.clone()) }
+    }
+    let lead = if whole.starts_with("//") && !whole.starts_with("///") { "//" } else { "/" }
+    "${lead}${std.text.join(parts, "/")}"
+}
+
+/// `os.path.realpath` without strictness: what cannot be read stays as it is written.
+pub fn real(path: str) -> str needs { std.sys.FsSys } fails { kit.doc.Stop } {
+    let at = if path.starts_with("/") { "/" } else { working_folder()? }
+    let rest: Vec<Step> = []
+    push_steps(mut rest, path)
+    let seen: Map<str, str> = Map.new()
+    while rest.try_pop() is .Some(step) {
+        match step {
+            .Done { link } => seen.insert(link, at.clone()),
+            .Name { name } => {
+                if name == ".." {
+                    at = parent(at)
+                    continue
+                }
+                let next = if at == "/" { "/${name}" } else { "${at}/${name}" }
+                let known: Option<str> = seen.get_cloned(next)
+                if known is .Some(target) {
+                    // Empty text marks a link that is still being followed, which is a loop.
+                    at = if target == "" { next } else { target.clone() }
+                    continue
+                }
+                let link: Option<str> = read_link(next)?
+                if link is .Some(target) {
+                    if target.starts_with("/") { at = "/" }
+                    seen.insert(next.clone(), "")
+                    rest.push(Step.Done { link: next.clone() })
+                    push_steps(mut rest, target)
+                } else { at = next }
+            }
+        }
+    }
+    at
+}
+
+enum Step { Name { name: str }, Done { link: str } }
+
+fn push_steps(mut rest: Vec<Step>, path: str) {
+    let parts: Vec<str> = []
+    for part in path.split("/") { if part != "" && part != "." { parts.push(part.clone()) } }
+    while parts.try_pop() is .Some(name) { rest.push(Step.Name { name }) }
+}
+
+pub fn parent(path: str) -> str {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { cut = i } }
+    if cut == 0 { return if path.starts_with("/") { "/" } else { "." } }
+    path[0..cut].clone()
+}
+
+/// The last component of a path.
+pub fn leaf(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == 47 { from = i + 1 } }
+    path[from..path.len()].clone()
+}
+
+/// `Path.suffix`: the last dot and what follows it, unless only dots come before it or nothing follows.
+pub fn suffix(path: str) -> str {
+    let name = leaf(normal(path))
+    let start: u64 = 0
+    while start < name.len() && name.byte(start) == 46 { start += 1 }
+    let dot: Option<u64> = .None
+    for i in start..name.len() { if name.byte(i) == 46 { dot = .Some(i) } }
+    if dot is .Some(i) { return name[i..name.len()].clone() }
+    ""
+}
+
+fn read_link(path: str) -> Option<str> needs { std.sys.FsSys } fails { kit.doc.Stop } {
+    let buffer: Vec<u8> = Vec.filled(4096, 0)
+    let size: i64 = std.sys.FsSys.readlink(path, mut buffer) catch { _ => return .None }
+    if size >= 4096 { fail kit.doc.Stop.Unported { why: "a very long symbolic link" } }
+    buffer.truncate(size.to_u64())
+    let text = std.text.from_utf8(buffer) catch { _ => fail kit.doc.Stop.Unported { why: "a symbolic link that is not UTF-8" } }
+    .Some(text)
+}
+
+/// What a file is, when it can be read. Symbolic links are followed.
+pub fn status(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .None }
+    .Some(info)
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { if status(path) is .Some(info) { info.kind == .File } else { false } }
+
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } { if status(path) is .Some(info) { info.kind == .Dir } else { false } }
+
+/// Reads a whole file, or fails as `Path.read_bytes` does.
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Fs, Files, std.os.Libc } fails { kit.doc.Stop } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if move data is .Some(bytes) { return move bytes }
+    let fd = std.os.Libc.open(path, 0, 0) catch { e => fail os_error(e.code, path) }
+    let _ = Files.close(fd) catch { _ => 0 }
+    fail kit.doc.Stop.Unported { why: "a file that opens but cannot be read" }
+}
+
+fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if status(a) is .Some(x) { if status(b) is .Some(y) { return x.kind == .File && y.kind == .File && x.inode == y.inode && x.dev == y.dev && x.inode != 0 } }
+    false
+}
+
+/// Makes a folder that only its owner can use, and the folders above it.
+pub fn make_private(path: str) needs { std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    if is_folder(path) { return }
+    let missing: Vec<str> = []
+    let above = parent(path)
+    while status(above).is_none() && above != "/" && above != "." {
+        missing.push(above.clone())
+        above = parent(above)
+    }
+    while missing.try_pop() is .Some(folder) { let _ = std.sys.FsSys.mkdir(folder, 511) catch { e => fail os_error(e.code, folder) } }
+    let _ = std.sys.FsSys.mkdir(path, 448) catch { e => fail os_error(e.code, path) }
+}
+
+/// Refuses an output that is its own input. Both paths have their home folder filled in.
+pub fn check_alias(source: str, target: str) needs { std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    if real(source)? == real(target)? || same_file(source, target) { fail failed("ValueError", "Source and destination must be different files") }
+}
+
+pub fn failed(kind: str, message: str) -> kit.doc.Stop { kit.doc.Stop.Failed { kind: kind.clone(), message: message.clone() } }
+
+/// A new file beside its destination, which receives standard output until it is published or dropped.
+pub struct Draft { target: str, folder: str, path: str, overwrite: bool }
+
+/// Starts an output file as `SaveDecode` does and sends standard output to it.
+pub fn start(target: str, overwrite: bool) -> Draft needs { std.sys.Fs, std.sys.Random, Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let whole = real(target)?
+    let folder = new_folder(parent(whole))?
+    let path = "${folder}/Decode.json"
+    let draft = Draft { target: whole, folder, path: path.clone(), overwrite }
+    // Write only, create, truncate, close on exec.
+    let fd = std.os.Libc.open(path, 524865, 438) catch {
+        e => {
+            draft.drop()
+            fail os_error(e.code, path)
+        }
+    }
+    Files.dup2(fd, 1) catch {
+        e => {
+            draft.drop()
+            fail os_error(e.code, path)
+        }
+    }
+    let _ = Files.close(fd) catch { _ => 0 }
+    draft
+}
+
+pub fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { kit.doc.Stop } {
+    std.sys.Random.bytes(count) catch { _ => fail kit.doc.Stop.Unported { why: "random numbers that the system does not give" } }
+}
+
+fn new_folder(beside: str) -> str needs { std.sys.Random, std.sys.FsSys } fails { kit.doc.Stop } {
+    let letters = "abcdefghijklmnopqrstuvwxyz0123456789_"
+    let lead = if beside == "/" { "/" } else { "${beside}/" }
+    for _ in 0..100u64 {
+        let name = std.bytes.Bytes.new()
+        for b in random_bytes(8)? { name.push_byte(letters.byte(b.to_u64() % 37)) }
+        let path = "${lead}.kit-${kit.model.owned(name)}"
+        let made: i32 = std.sys.FsSys.mkdir(path, 448) catch {
+            e => {
+                if e.code != EEXIST { fail os_error(e.code, path) }
+                -1
+            }
+        }
+        if made == 0 { return path }
+    }
+    fail failed("FileExistsError", "[Errno 17] No usable temporary directory name found")
+}
+
+/// Puts a finished draft in place of its destination. Without `overwrite` the destination must not exist.
+pub fn Draft.publish(d: Draft) needs { std.sys.Fs, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let both = "${kit.pytext.repr_printable(d.path)} -> ${kit.pytext.repr_printable(d.target)}"
+    try {
+        if d.overwrite {
+            if status(d.target) is .Some(info) { let _ = std.sys.FsSys.fchmod(1, info.mode.to_u32() & 4095)? }
+            let _ = std.os.Libc.rename(d.path, d.target)?
+        } else { let _ = std.sys.FsSys.link(d.path, d.target)? }
+    } catch {
+        std.os.Errno { code } => {
+            d.drop()
+            fail described(code, both)
+        }
+    }
+    d.drop()
+}
+
+pub fn Draft.drop(d: Draft) needs { std.sys.FsSys, std.os.Libc } {
+    let _ = std.os.Libc.unlink(d.path) catch { _ => 0 }
+    let _ = std.sys.FsSys.rmdir(d.folder) catch { _ => 0 }
+}

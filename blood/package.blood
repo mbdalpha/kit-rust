@@ -2,5 +2,7 @@ Package {
     name: "kit"
     version: "0.1.0"
     entry: "kit.main"
-    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    // `paths` sends standard output to a file; `child` passes signals on to a script.
+    ffi: Ffi { symbols: ["close", "dup2", "getpid", "kill", "posix_spawn_file_actions_addclosefrom_np", "signal", "sigprocmask", "sigwait"] }
+    caps: [.Env, .Fs, .Random, .Scheduler, .Stdio]
 }

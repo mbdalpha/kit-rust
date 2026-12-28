@@ -71,9 +71,15 @@ def RepeatedDeclaration(Data: bytes) -> bytes:
     return Data[:Second] + Data[First : First + 16] + Data[Second + 16 :]
 
 
+def HasFixtures(Files: list[Path]) -> bool:
+    return any(Item.name == "Tilton_Set.CATProduct" for Item in Files)
+
+
 def AssemblyCases(Files: list[Path], Folder: Path) -> Iterator[list[str]]:
     """Lay out assemblies that the sample files alone do not cover."""
     Named = {Item.name: Item.read_bytes() for Item in Files}
+    if not HasFixtures(Files):
+        return
     Tilton = Named["Tilton_Set.CATProduct"]
     Pedal = Named["Brake_Pedal_Assembly - Backup 2.CATProduct"]
     Layouts: dict[str, dict[str, bytes]] = {
@@ -174,7 +180,9 @@ def MainEntry() -> int:
                 if Left != Right:
                     print(f"  {Kind} {Describe(Left, Right)}")
         Missing = [Text for Text in KBranches if not any(Text in Want[1] + Want[2] for Want in Wanted)]
-        if Missing:
+        if not HasFixtures(Files):
+            print("assembly cases and branch coverage skipped: no Tilton_Set.CATProduct among the inputs")
+        elif Missing:
             Failures += 1
             print("NOT REACHED by any case:", *(Text.decode() for Text in Missing))
         Exits = {Code: sum(Want[0] == Code for Want in Wanted) for Code in sorted({Want[0] for Want in Wanted})}

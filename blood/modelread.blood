@@ -1,0 +1,138 @@
+namespace kit.model
+
+/// Text as Python's `read_text("utf-8")` returns it: UTF-8 is checked and every line ending becomes a line feed.
+pub fn read_text(move data: Vec<u8>) -> Vec<u8> fails { kit.doc.Stop } {
+    std.bytes.validate_utf8(data) catch { _ => fail utf8_error(data) }
+    let first = std.bytes.find_byte(data, 0, data.len(), 13)
+    if first == data.len() { return move data }
+    let to = first
+    let at = first
+    while at < data.len() {
+        let b = data[at]
+        if b == 13 {
+            data[to] = 10
+            if at + 1 < data.len() && data[at + 1] == 10 { at += 1 }
+        } else { data[to] = b }
+        at += 1
+        to += 1
+    }
+    data.truncate(to)
+    move data
+}
+
+/// The error Python gives for the first bytes that are not UTF-8.
+fn utf8_error(d: [u8]) -> kit.doc.Stop {
+    let at: u64 = 0
+    let start = "invalid start byte"
+    let next = "invalid continuation byte"
+    while at < d.len() {
+        let b = d[at]
+        if b < 128 {
+            at += 1
+            continue
+        }
+        let size: u64 = if b >= 194 && b <= 223 { 2 } else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 }
+        if size == 0 { return decode_error(d, at, 1, start) }
+        let good: u64 = 1
+        while good < size && at + good < d.len() {
+            let c = d[at + good]
+            let low: u8 = if good == 1 && b == 224 { 160 } else if good == 1 && b == 240 { 144 } else { 128 }
+            let high: u8 = if good == 1 && b == 237 { 159 } else if good == 1 && b == 244 { 143 } else { 191 }
+            if c < low || c > high { return decode_error(d, at, good, next) }
+            good += 1
+        }
+        if good < size { return decode_error(d, at, good, "unexpected end of data") }
+        at += size
+    }
+    crash("text that is not UTF-8")
+}
+
+fn decode_error(d: [u8], at: u64, count: u64, why: str) -> kit.doc.Stop {
+    if count == 1 {
+        let out = std.bytes.Bytes.new()
+        push_hex(mut out, d[at].to_u32(), 2)
+        return failed("UnicodeDecodeError", "'utf-8' codec can't decode byte 0x${owned(out)} in position ${at}: ${why}")
+    }
+    failed("UnicodeDecodeError", "'utf-8' codec can't decode bytes in position ${at}-${at + count - 1}: ${why}")
+}
+
+/// The documents in an assembly, depth first, starting with `root`.
+pub fn Model.documents(m: Model, root: u32) -> Vec<u32> fails { kit.doc.Stop } {
+    let found: Vec<u32> = []
+    let pending: Vec<u32> = [root]
+    while pending.try_pop() is .Some(node) {
+        found.push(node)
+        let assembly = m.get(node, kit.schema.N_ASSEMBLY)?
+        if assembly == NULL { continue }
+        let children = m.items(assembly, kit.schema.N_DOCUMENTS)?
+        let i = children.len()
+        while i > 0 {
+            i -= 1
+            let nested = m.get(children[i], kit.schema.N_DOCUMENT)?
+            if m.is_record(nested, kit.schema.T_CAD_DOCUMENT) { pending.push(nested) }
+        }
+    }
+    move found
+}
+
+/// Refuses a face offset in a document that has no B-rep.
+pub fn Model.check_offset_read(m: Model) fails { kit.doc.Stop } {
+    for node in m.documents(m.root)? {
+        if m.get(node, kit.schema.N_BREP)? != NULL { continue }
+        for step in m.items(node, kit.schema.N_FEATURE_TIMELINE)? {
+            if m.is_record(m.get(step, kit.schema.N_DEFINITION)?, kit.schema.T_FACE_OFFSET) {
+                fail failed("CadDocumentValidationError", "face offset input requires resolved face topology")
+            }
+        }
+    }
+}
+
+/// Checks a loaded document, selects its configuration and updates its capabilities.
+pub fn Model.accept(mut m: Model, options: kit.doc.ReadOptions) fails { kit.doc.Stop } {
+    if !m.is_record(m.root, kit.schema.T_CAD_DOCUMENT) { fail type_error("JSON does not describe a CadDocument") }
+    m.check_offset_read()?
+    if options.configuration is .Some(name) { m.select(name)? }
+    m.assert_valid(m.root)?
+    m.retain_capabilities(m.root)?
+}
+
+/// Makes the named configuration the active one.
+fn Model.select(mut m: Model, name: str) fails { kit.doc.Stop } {
+    let list = m.items(m.root, kit.schema.N_CONFIGURATIONS)?.to_vec()
+    let chosen: Vec<u32> = []
+    for item in list {
+        m.only(item, kit.schema.T_CONFIGURATION)?
+        let id = m.get(item, kit.schema.N_ID)?
+        let title = m.get(item, kit.schema.N_NAME)?
+        m.check_hash(id, false)?
+        m.check_hash(title, false)?
+        if m.is_str(id, name) || m.is_str(title, name) { chosen.push(id) }
+    }
+    if chosen.len() == 0 { fail value_error("configuration ${repr_text(raw(name))} is unavailable") }
+    let changed: Vec<u32> = []
+    for item in list {
+        let node = m.duplicate(item)
+        let active = m.has(chosen, m.get(item, kit.schema.N_ID)?)
+        m.set(node, kit.schema.N_ACTIVE, if active { TRUE } else { FALSE })?
+        changed.push(node)
+    }
+    let tuple = m.add_group(.Tuple, changed)
+    m.set(m.root, kit.schema.N_CONFIGURATIONS, tuple)?
+}
+
+/// Python filters every document it reads. With nothing left out, only an unfounded `native_payloads` goes.
+fn Model.retain_capabilities(mut m: Model, root: u32) fails { kit.doc.Stop } {
+    let nodes = m.documents(root)?
+    for node in nodes {
+        let kept = false
+        for inner in m.documents(node)? { if m.truth(m.get(inner, kit.schema.N_BREP_PAYLOADS)?) { kept = true } }
+        if kept { continue }
+        let caps = m.get(node, kit.schema.N_CAPABILITIES)?
+        let left: Vec<u32> = []
+        for item in m.links_of(caps) { if !m.is_str(item, "native_payloads") { left.push(item) } }
+        if left.len() < m.links_of(caps).len() {
+            let set = m.add_group(.FrozenSet, left)
+            m.set(node, kit.schema.N_CAPABILITIES, set)?
+        }
+    }
+}

@@ -1,0 +1,165 @@
+namespace kit.pyscan
+
+/// The kinds of token that matter for finding a call. `Text` is a plain string, `Other` everything without a kind of its own.
+@derive(Copy, Eq)
+enum Kind { Name, Text, Open, Close, Comma, Dot, Other, End }
+
+struct Token { kind: Kind, from: u64, to: u64 }
+
+struct Scanner { at: u64, brackets: Vec<u8> }
+
+fn broken() -> kit.doc.Stop { kit.paths.failed("ValueError", "Selected research reader has invalid Python syntax") }
+
+fn is_name(b: u8) -> bool { b == 95 || b >= 128 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+/// Whether a research reader adds an argument named `--native-verify`.
+/// Python Kit parses the script. This reads its tokens, so a script with a syntax error can pass here and then fail when it runs.
+pub fn can_verify(path: str) -> bool needs { std.sys.Fs, kit.paths.Files, std.os.Libc } fails { kit.doc.Stop } {
+    let data = kit.paths.read(path)?
+    if data.len() > 1048576 { fail kit.paths.failed("ValueError", "Selected reader exceeds the capability inspection limit") }
+    std.bytes.validate_utf8(data) catch { _ => fail kit.doc.Stop.Unported { why: "a research reader that is not UTF-8" } }
+    if data.contains(0) { fail broken() }
+    let s = Scanner { at: 0, brackets: [] }
+    let found = false
+    let before = Kind.Other
+    let last = Token { kind: .Other, from: 0, to: 0 }
+    // Every open call of `.add_argument`, with whether its current argument is only the wanted text.
+    let calls: Vec<Call> = []
+    while true {
+        let t = s.next(data)?
+        if t.kind == .End { break }
+        let depth = s.brackets.len()
+        let opens_call = t.kind == .Open && data[t.from] == 40 && last.kind == .Name && before == .Dot
+            && std.bytes.eq(data[last.from..last.to], b"add_argument")
+        if calls.len() > 0 {
+            let top = calls.len() - 1
+            let c = calls[top]
+            if t.kind == .Close && depth < c.depth {
+                if c.fits && c.text == "--native-verify" { found = true }
+                let _ = calls.try_pop()
+            }
+            else if t.kind == .Comma && depth == c.depth {
+                if c.fits && c.text == "--native-verify" { found = true }
+                calls[top] = Call { depth: c.depth, fits: true, text: "" }
+            }
+            else if t.kind == .Text { calls[top] = Call { depth: c.depth, fits: c.fits, text: "${c.text}${content(data, t)?}" } }
+            else if !(t.kind == .Open && data[t.from] == 40) && !(t.kind == .Close && data[t.from] == 41) { calls[top] = Call { depth: c.depth, fits: false, text: c.text.clone() } }
+        }
+        if opens_call { calls.push(Call { depth, fits: true, text: "" }) }
+        before = last.kind
+        last = t
+    }
+    if s.brackets.len() > 0 { fail broken() }
+    found
+}
+
+struct Call { depth: u64, fits: bool, text: str }
+
+/// What a string token means. Only text without escapes matters here.
+fn content(d: [u8], t: Token) -> str fails { kit.doc.Stop } {
+    let from = t.from
+    while d[from] != 34 && d[from] != 39 { from += 1 }
+    let size: u64 = if t.to - from >= 6 && d[from + 1] == d[from] && d[from + 2] == d[from] { 3 } else { 1 }
+    let body = d[from + size..t.to - size]
+    if std.bytes.find_byte(body, 0, body.len(), 92) < body.len() { return "\\" }
+    std.text.from_utf8_slice(body) catch { _ => fail broken() }
+}
+
+fn Scanner.next(mut s: Scanner, d: [u8]) -> Token fails { kit.doc.Stop } {
+    while s.at < d.len() {
+        let b = d[s.at]
+        if b == 35 { while s.at < d.len() && d[s.at] != 10 { s.at += 1 } }
+        else if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 92 { s.at += 1 }
+        else { break }
+    }
+    let from = s.at
+    if from >= d.len() { return Token { kind: .End, from, to: from } }
+    let b = d[from]
+    if is_name(b) {
+        while s.at < d.len() && is_name(d[s.at]) { s.at += 1 }
+        let quoted = s.at < d.len() && (d[s.at] == 34 || d[s.at] == 39)
+        if quoted && is_prefix(d[from..s.at]) {
+            let kind = s.string(d, from)?
+            return Token { kind, from, to: s.at }
+        }
+        return Token { kind: .Name, from, to: s.at }
+    }
+    if b == 34 || b == 39 {
+        let kind = s.string(d, from)?
+        return Token { kind, from, to: s.at }
+    }
+    s.at += 1
+    let kind: Kind = match b {
+        40 | 91 | 123 => {
+            s.brackets.push(b)
+            .Open
+        }
+        41 | 93 | 125 => {
+            let open = s.brackets.try_pop() ?? 0
+            if (b == 41 && open != 40) || (b == 93 && open != 91) || (b == 125 && open != 123) { fail broken() }
+            .Close
+        }
+        44 => .Comma,
+        46 => .Dot,
+        _ => .Other,
+    }
+    Token { kind, from, to: s.at }
+}
+
+fn is_prefix(d: [u8]) -> bool {
+    if d.len() > 2 { return false }
+    for b in d { match b | 32 { 114 | 98 | 117 | 102 | 116 => {}, _ => return false } }
+    true
+}
+
+/// Moves past a string whose quote is at the current place. Its prefix starts at `from`.
+fn Scanner.string(mut s: Scanner, d: [u8], from: u64) -> Kind fails { kit.doc.Stop } {
+    let is_format = false
+    let is_bytes = false
+    for b in d[from..s.at] {
+        if b | 32 == 102 || b | 32 == 116 { is_format = true }
+        if b | 32 == 98 { is_bytes = true }
+    }
+    let quote = d[s.at]
+    let is_long = s.at + 2 < d.len() && d[s.at + 1] == quote && d[s.at + 2] == quote
+    s.at += if is_long { 3 } else { 1 }
+    while true {
+        if s.at >= d.len() { fail broken() }
+        let b = d[s.at]
+        if b == 92 { s.at += 2 }
+        else if b == quote && (!is_long || (s.at + 2 < d.len() && d[s.at + 1] == quote && d[s.at + 2] == quote)) {
+            s.at += if is_long { 3 } else { 1 }
+            break
+        }
+        else if b == 10 && !is_long { fail broken() }
+        else if b == 123 && is_format {
+            s.at += 1
+            if s.at < d.len() && d[s.at] == 123 { s.at += 1 } else { s.replacement(d)? }
+        }
+        else { s.at += 1 }
+    }
+    if is_format || is_bytes { .Other } else { .Text }
+}
+
+/// Moves past an expression in a format string, up to and with its closing brace.
+fn Scanner.replacement(mut s: Scanner, d: [u8]) fails { kit.doc.Stop } {
+    let depth = s.brackets.len()
+    s.brackets.push(123)
+    while s.brackets.len() > depth {
+        while s.at < d.len() && (d[s.at] == 32 || d[s.at] == 10) { s.at += 1 }
+        // After a colon at this level comes a format, where quotes and other marks are plain text.
+        if s.at < d.len() && d[s.at] == 58 && s.brackets.len() == depth + 1 {
+            s.at += 1
+            while s.at < d.len() && d[s.at] != 125 {
+                let b = d[s.at]
+                s.at += 1
+                if b == 123 { s.replacement(d)? }
+            }
+            if s.at >= d.len() { fail broken() }
+            s.at += 1
+            let _ = s.brackets.try_pop()
+            return
+        }
+        if s.next(d)?.kind == .End { fail broken() }
+    }
+}

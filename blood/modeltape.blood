@@ -1,0 +1,287 @@
+namespace kit.model
+
+/// One JSON value in source order. For `Tuple`-free JSON the tags in use are Null, False, True, Int, Big, Real, Text, List and Map.
+/// `end` is the index after the value and everything in it. A map holds key, value, key, value.
+@derive(Copy)
+struct Mark { cell: Cell, end: u32 = 0 }
+
+/// The whole JSON text is read before any of it is interpreted, because Python reports syntax errors first.
+struct Tape { marks: Vec<Mark>, extra: Vec<u8> }
+
+struct Scan { at: u64, text: str }
+
+fn json_error(d: [u8], at: u64, message: str) -> kit.doc.Stop {
+    let line: u64 = 1
+    let column: u64 = 1
+    let count: u64 = 0
+    for i in 0..at {
+        let b = d[i]
+        // Continuation bytes belong to the character before them.
+        if b >= 128 && b < 192 { continue }
+        count += 1
+        if b == 10 {
+            line += 1
+            column = 1
+        } else { column += 1 }
+    }
+    failed("JSONDecodeError", "${message}: line ${line} column ${column} (char ${count})")
+}
+
+fn blank(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && (d[at] == 32 || d[at] == 10 || d[at] == 13 || d[at] == 9) { at += 1 }
+    at
+}
+
+fn hex4(d: [u8], at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    std.json.decode_hex4(d, at)
+}
+
+fn push_wide(mut out: Vec<u8>, c: u32) {
+    if c < 128 { out.push(c.to_u8()) }
+    else if c < 2048 {
+        out.push((192 | (c >> 6)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    }
+    else if c < 65536 {
+        out.push((224 | (c >> 12)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    }
+    else {
+        out.push((240 | (c >> 18)).to_u8())
+        out.push((128 | ((c >> 12) & 63)).to_u8())
+        out.push((128 | ((c >> 6) & 63)).to_u8())
+        out.push((128 | (c & 63)).to_u8())
+    }
+}
+
+/// The next quote, backslash or control character, or the end of the text.
+fn text_stop(d: [u8], from: u64) -> u64 {
+    let at = std.json.stop_at(d, from)
+    while at < d.len() && d[at] >= 128 { at = std.json.stop_at(d, at + 1) }
+    at
+}
+
+/// Reads the text after an opening quote at `open`, and leaves `at` after the closing one.
+fn Tape.string(mut t: Tape, d: [u8], open: u64, mut at: u64) -> Cell fails { kit.doc.Stop } {
+    let from = open + 1
+    let stop = text_stop(d, from)
+    if stop < d.len() && d[stop] == 34 {
+        at = stop + 1
+        return Cell { tag: .Text, size: (stop - from).to_u32(), at: from }
+    }
+    let start = t.extra.len()
+    let done = from
+    while true {
+        let next = text_stop(d, done)
+        t.extra.push_bytes(d[done..next])
+        if next >= d.len() { fail json_error(d, open, "Unterminated string starting at") }
+        let b = d[next]
+        if b == 34 {
+            at = next + 1
+            break
+        }
+        if b < 32 { fail json_error(d, next, "Invalid control character at") }
+        if next + 1 >= d.len() { fail json_error(d, open, "Unterminated string starting at") }
+        let e = d[next + 1]
+        done = next + 2
+        match e {
+            34 | 92 | 47 => t.extra.push(e),
+            98 => t.extra.push(8),
+            102 => t.extra.push(12),
+            110 => t.extra.push(10),
+            114 => t.extra.push(13),
+            116 => t.extra.push(9),
+            117 => {
+                let first: Option<u32> = hex4(d, next + 2)
+                if first is .Some(high) {
+                    done = next + 6
+                    if high >= 55296 && high < 56320 && done + 1 < d.len() && d[done] == 92 && d[done + 1] == 117 {
+                        let second: Option<u32> = hex4(d, done + 2)
+                        if second is .Some(low) {
+                            if low >= 56320 && low < 57344 {
+                                push_wide(mut t.extra, 65536 + ((high - 55296) << 10) + (low - 56320))
+                                done += 6
+                                continue
+                            }
+                        } else { fail json_error(d, done + 1, "Invalid \\uXXXX escape") }
+                    }
+                    push_wide(mut t.extra, high)
+                } else { fail json_error(d, next + 1, "Invalid \\uXXXX escape") }
+            }
+            _ => fail json_error(d, next, "Invalid \\escape"),
+        }
+    }
+    Cell { tag: .Text, size: (t.extra.len() - start).to_u32(), at: EXTRA + start }
+}
+
+fn digits(d: [u8], from: u64) -> u64 {
+    let at = from
+    while at < d.len() && d[at] >= 48 && d[at] <= 57 { at += 1 }
+    at
+}
+
+fn starts(d: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    at + w.len() <= d.len() && d[at..at + w.len()] == w
+}
+
+fn real_cell(x: f64) -> Cell { Cell { tag: .Real, at: x.to_bits() } }
+
+/// Reads a number or a word. Everything else is not a value.
+fn scalar(d: [u8], mut at: u64) -> Cell fails { kit.doc.Stop } {
+    let from = at
+    let b = if from < d.len() { d[from] } else { 0 }
+    if b == 110 && starts(d, from, "null") {
+        at = from + 4
+        return Cell { tag: .Null }
+    }
+    if b == 116 && starts(d, from, "true") {
+        at = from + 4
+        return Cell { tag: .True }
+    }
+    if b == 102 && starts(d, from, "false") {
+        at = from + 5
+        return Cell { tag: .False }
+    }
+    if b == 78 && starts(d, from, "NaN") {
+        at = from + 3
+        return real_cell(0.0f64 / 0.0f64)
+    }
+    if b == 73 && starts(d, from, "Infinity") {
+        at = from + 8
+        return real_cell(1.0f64 / 0.0f64)
+    }
+    if b == 45 && starts(d, from, "-Infinity") {
+        at = from + 9
+        return real_cell(-1.0f64 / 0.0f64)
+    }
+    let first = if b == 45 { from + 1 } else { from }
+    if first >= d.len() || d[first] < 48 || d[first] > 57 { fail json_error(d, from, "Expecting value") }
+    let end = if d[first] == 48 { first + 1 } else { digits(d, first) }
+    let whole = end
+    if end + 1 < d.len() && d[end] == 46 && d[end + 1] >= 48 && d[end + 1] <= 57 { end = digits(d, end + 1) }
+    if end < d.len() && (d[end] == 101 || d[end] == 69) {
+        let sign = if end + 1 < d.len() && (d[end + 1] == 43 || d[end + 1] == 45) { end + 2 } else { end + 1 }
+        if sign < d.len() && d[sign] >= 48 && d[sign] <= 57 { end = digits(d, sign) }
+    }
+    at = end
+    if end > whole {
+        let x = std.num.parse_f64_bytes(d[from..end]) catch { _ => return fail kit.doc.Stop.Unported { why: "a JSON number that Blood cannot read" } }
+        return real_cell(x)
+    }
+    let size = whole - first
+    if size > 4300 {
+        fail failed("ValueError", "Exceeds the limit (4300 digits) for integer string conversion: value has ${size} digits; use sys.set_int_max_str_digits() to increase the limit")
+    }
+    if size <= 18 {
+        let n: i64 = 0
+        for i in first..whole { n = n * 10 + (d[i] - 48).to_i64() }
+        return Cell { tag: .Int, at: (if b == 45 { 0 - n } else { n }).to_u64() }
+    }
+    let n = std.num.parse_i64_bytes(d[from..whole]) catch { _ => return Cell { tag: .Big, size: (whole - from).to_u32(), at: from } }
+    Cell { tag: .Int, at: n.to_u64() }
+}
+
+/// Python's scanner overflows its stack somewhat past this. Its decoder stops much earlier, at MAX_FRAMES.
+const MAX_NESTING: u64 = 39000
+
+struct Open { mark: u64, map: bool }
+
+fn parse_tape(d: [u8]) -> Tape fails { kit.doc.Stop } {
+    let t = Tape { marks: Vec.with_capacity<Mark>(d.len() / 8 + 16), extra: [] }
+    if starts(d, 0, "\u{feff}") { fail json_error(d, 0, "Unexpected UTF-8 BOM (decode using utf-8-sig)") }
+    let open: Vec<Open> = []
+    let at = blank(d, 0)
+    // Each turn reads one value. A map's key is read together with the value that follows it.
+    while true {
+        let b = if at < d.len() { d[at] } else { 0 }
+        let closed = true
+        if b == 123 || b == 91 {
+            let map = b == 123
+            let mark = t.marks.len()
+            if open.len() >= MAX_NESTING { fail crash("JSON nested too deeply") }
+            t.marks.push(Mark { cell: Cell { tag: if map { Tag.Map } else { Tag.List } } })
+            let next = blank(d, at + 1)
+            if next < d.len() && d[next] == (if map { 125u8 } else { 93u8 }) {
+                t.marks[mark].end = t.marks.len().to_u32()
+                at = next + 1
+            } else {
+                open.push(Open { mark, map })
+                if map {
+                    if next >= d.len() || d[next] != 34 { fail json_error(d, next, "Expecting property name enclosed in double quotes") }
+                    at = t.key(d, next)?
+                } else { at = next }
+                closed = false
+            }
+        }
+        else {
+            let cell = if b == 34 {
+                let next = at
+                let c = t.string(d, at, mut next)?
+                at = next
+                c
+            } else { scalar(d, mut at)? }
+            t.marks.push(Mark { cell, end: (t.marks.len() + 1).to_u32() })
+        }
+        if !closed { continue }
+        // A finished value may finish the containers around it too.
+        while true {
+            if open.len() == 0 {
+                let end = blank(d, at)
+                if end < d.len() { fail json_error(d, end, "Extra data") }
+                return move t
+            }
+            let top = open[open.len() - 1]
+            let mark = top.mark
+            let map = top.map
+            t.marks[mark].cell.size += 1
+            let comma = blank(d, at)
+            let c = if comma < d.len() { d[comma] } else { 0 }
+            if c == 44 {
+                let next = blank(d, comma + 1)
+                let n = if next < d.len() { d[next] } else { 0 }
+                if map {
+                    if n == 125 { fail json_error(d, comma, "Illegal trailing comma before end of object") }
+                    if n != 34 { fail json_error(d, next, "Expecting property name enclosed in double quotes") }
+                    at = t.key(d, next)?
+                } else {
+                    if n == 93 { fail json_error(d, comma, "Illegal trailing comma before end of array") }
+                    at = next
+                }
+                break
+            }
+            if c != (if map { 125u8 } else { 93u8 }) { fail json_error(d, comma, "Expecting ',' delimiter") }
+            t.marks[mark].end = t.marks.len().to_u32()
+            at = comma + 1
+            open.truncate(open.len() - 1)
+        }
+    }
+    move t
+}
+
+/// Reads a key and its colon, and returns where the value starts.
+fn Tape.key(mut t: Tape, d: [u8], open: u64) -> u64 fails { kit.doc.Stop } {
+    let at = open
+    let cell = t.string(d, open, mut at)?
+    t.marks.push(Mark { cell, end: (t.marks.len() + 1).to_u32() })
+    let colon = blank(d, at)
+    if colon >= d.len() || d[colon] != 58 { fail json_error(d, colon, "Expecting ':' delimiter") }
+    blank(d, colon + 1)
+}
+
+/// Whether JSON is an object with this key, or `.None` when it is no object.
+pub fn has_root_key(d: [u8], key: str) -> Option<bool> fails { kit.doc.Stop } {
+    let t = parse_tape(d)?
+    if t.marks[0].cell.tag != .Map { return .None }
+    let l = Loader { m: Model.new(d.to_vec()), marks: t.marks.clone(), stack: [], pairs: [] }
+    l.m.extra = t.extra.clone()
+    let i: u64 = 1
+    while i < t.marks[0].end.to_u64() {
+        if l.key_is(i.to_u32(), key) { return .Some(true) }
+        i = t.marks[i + 1].end.to_u64()
+    }
+    .Some(false)
+}

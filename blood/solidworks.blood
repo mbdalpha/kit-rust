@@ -1,7 +1,7 @@
 namespace kit.solidworks
 
 /// Whether these are the version bytes of a container this reader accepts.
-fn is_version(_version: [u8]) -> bool { false }
+fn is_version(version: [u8]) -> bool { version[0] == 0 && version[1] == 0 && version[2] == 0 && (version[3] == 3 || version[3] == 4) }
 
 /// How sure the SOLIDWORKS reader is that it can read `data`, from 0 to 1.
 pub fn confidence(_path: str, data: [u8]) -> f64 fails { kit.doc.Stop } {

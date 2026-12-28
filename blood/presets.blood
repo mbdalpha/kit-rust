@@ -1,0 +1,251 @@
+namespace kit.presets
+
+/// A saved or local set of arguments for `kit run`. A setting of `.None` is a flag that is on.
+struct Preset { root: str, output: str, options: Vec<(str, Option<str>)>, is_off: Vec<bool> }
+
+fn value_error(message: str) -> kit.doc.Stop { kit.paths.failed("ValueError", message) }
+
+fn unsafe_path(root: str) -> kit.doc.Stop { kit.paths.failed("UnsafePath", "path escapes trusted root ${kit.pytext.repr_printable(root)}") }
+
+fn is_inside(path: str, root: str) -> bool {
+    path == root || root == "/" || (path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == 47)
+}
+
+fn missing(path: str) -> kit.doc.Stop {
+    kit.paths.failed("FileNotFoundError", "[Errno 2] No such file or directory: ${kit.pytext.repr_printable(path)}")
+}
+
+/// Resolves a path that must stay under a folder, by its spelling and through its links.
+pub fn within(path: str, folder: str) -> str needs { std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    let root = kit.paths.real(folder)?
+    if kit.paths.status(root).is_none() { fail missing(root) }
+    let whole = if path.starts_with("/") { kit.paths.absolute(path)? } else { kit.paths.absolute("${root}/${path}")? }
+    if !is_inside(whole, root) { fail unsafe_path(root) }
+    let found = kit.paths.real(whole)?
+    if !is_inside(found, root) { fail unsafe_path(root) }
+    found
+}
+
+fn is_checkout(folder: str) -> bool needs { std.sys.Fs } {
+    kit.paths.status("${folder}/.git").is_some() && kit.paths.is_folder("${folder}/src/convert")
+        && kit.paths.is_file("${folder}/re/automation/InferenceGrid/RunFeatureCatalogue.py")
+}
+
+/// `os.path.expanduser`, which leaves other accounts to Python.
+fn expand_home(path: str) -> str needs { std.sys.Env } fails { kit.doc.Stop } {
+    if !path.starts_with("~") { return path.clone() }
+    if path != "~" && !path.starts_with("~/") { fail kit.doc.Stop.Unported { why: "a path in the home folder of a named account" } }
+    "${kit.paths.home_folder()?}${path[1..path.len()]}"
+}
+
+fn temporary_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        let value: Option<str> = std.sys.Env.var(name)
+        if value is .Some(folder) {
+            if folder != "" {
+                let whole = kit.paths.absolute(folder)?
+                if kit.paths.is_folder(whole) { return whole }
+            }
+        }
+    }
+    "/tmp"
+}
+
+fn named_checkout(given: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    let path = kit.paths.absolute(expand_home(given)?)?
+    for root in [kit.paths.working_folder()?, kit.paths.home_folder()?] {
+        if root == "/" || !is_inside(path, root) { continue }
+        return within(path, root) catch { stop => {
+            match move stop {
+                .Failed { kind, message } => {
+                    if kind != "UnsafePath" { fail kit.doc.Stop.Failed { kind, message } }
+                    continue
+                }
+                other => fail move other,
+            }
+        } }
+    }
+    within(path, temporary_folder()?) catch { stop => match move stop {
+        .Failed { kind, message } => fail if kind == "UnsafePath" {
+            value_error("Environment selection requires a trusted Kit checkout inside the working directory home installation or temporary directory; use --root otherwise")
+        } else { kit.doc.Stop.Failed { kind, message } },
+        other => fail move other,
+    } }
+}
+
+/// The checkout that `KIT_RESEARCH_CHECKOUT` names, or the nearest one around the working folder.
+pub fn find_checkout() -> str needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    let given: Option<str> = std.sys.Env.var("KIT_RESEARCH_CHECKOUT")
+    if given is .Some(path) {
+        if path != "" {
+            let folder = named_checkout(path)?
+            if is_checkout(folder) { return folder }
+            fail no_checkout()
+        }
+    }
+    let at = kit.paths.working_folder()?
+    while true {
+        if is_checkout(at) { return at }
+        if at == "/" { break }
+        at = kit.paths.parent(at)
+    }
+    fail no_checkout()
+}
+
+fn no_checkout() -> kit.doc.Stop { value_error("Run from a trusted Kit checkout or configure ~/.kit/RunDefaults.json") }
+
+fn load(format: str) -> Option<Preset> needs { std.sys.Env, std.sys.Fs, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let given: Option<str> = std.sys.Env.var("KIT_RUN_DEFAULTS")
+    let home = kit.paths.home_folder()?
+    let path = "${home}/.kit/RunDefaults.json"
+    if given is .Some(value) {
+        if value != "" {
+            path = kit.paths.absolute(expand_home(value)?)?
+            if !is_inside(path, home) { fail value_error("KIT_RUN_DEFAULTS must name a file inside the user home") }
+        }
+    } else if kit.paths.status(path).is_none() { return .None }
+    let data = kit.paths.read(path)?
+    if data.len() > 65536 { fail value_error("Run defaults must not exceed 64 KiB") }
+    // Python guesses UTF-16 and UTF-32 from zero bytes and byte order marks.
+    if data.contains(0) || (data.len() > 0 && data[0] >= 128) { fail kit.doc.Stop.Unported { why: "run defaults that are not plain UTF-8" } }
+    std.bytes.validate_utf8(data) catch { _ => fail kit.doc.Stop.Unported { why: "run defaults that are not plain UTF-8" } }
+    if std.bytes.find(data, 0, data.len(), b"\"$") < data.len() || std.bytes.find(data, 0, data.len(), b"\\u0024") < data.len() {
+        fail kit.doc.Stop.Unported { why: "run defaults with tagged values" }
+    }
+    let m = kit.model.Model.new([])
+    let root = m.read_json(data)?
+    if m.cell(root).tag != .Map { fail value_error("Run defaults require a versioned JSON object") }
+    let version = m.entry(root, "schema_version") ?? 0
+    let formats = m.entry(root, "formats") ?? 0
+    let known = m.cell(root).size == 2 && m.entry(root, "schema_version").is_some() && m.entry(root, "formats").is_some()
+    if known { known = m.cell(version).tag == .Int && m.cell(version).at == 1 }
+    if !known { fail value_error("Run defaults require schema_version 1 and formats") }
+    if m.cell(formats).tag != .Map { fail value_error("Run defaults formats must be an object") }
+    let entry: Option<u32> = m.entry(formats, format)
+    if entry is .Some(node) { if node != kit.model.NULL { return .Some(read_preset(m, node)?) } }
+    .None
+}
+
+fn read_preset(m: kit.model.Model, node: u32) -> Preset needs { std.sys.Env } fails { kit.doc.Stop } {
+    if m.cell(node).tag != .Map { fail value_error("Run defaults require a format object") }
+    let root: Option<u32> = m.entry(node, "root")
+    let output: Option<u32> = m.entry(node, "output_root")
+    let options: Option<u32> = m.entry(node, "options")
+    if m.cell(node).size != 3 || root.is_none() || output.is_none() || options.is_none() { fail value_error("Run defaults require root, output_root and options") }
+    let preset = Preset { root: preset_path(m, root ?? 0)?, output: preset_path(m, output ?? 0)?, options: [], is_off: [] }
+    let list = options ?? 0
+    if m.cell(list).tag != .Map { fail value_error("Run defaults options must be an object") }
+    let links = m.links_of(list)
+    let i: u64 = 0
+    while i < links.len() {
+        let name = plain(m, links[i])?
+        if !is_long_flag(name) { fail value_error("Run defaults option names must be full long flags") }
+        match name {
+            "--root" | "--directory" | "--input" | "--pause" | "--resume" | "--help" => fail value_error("Run defaults cannot configure root or operation flags as options"),
+            _ => {}
+        }
+        let value = links[i + 1]
+        let tag = m.cell(value).tag
+        if tag == .True || tag == .False {
+            preset.options.push((name, .None))
+            preset.is_off.push(tag == .False)
+        } else {
+            if !m.is_text(value) { fail value_error("Run defaults option values must be strings or booleans") }
+            let text = plain(m, value)?
+            if text == "" || !is_printable(text) { fail value_error("Run defaults values must contain printable bounded text") }
+            if name == "--catalogue" || name == "--solidworks-catalogue" || name == "--fusion-catalogue" { text = preset_path(m, value)? }
+            preset.options.push((name, .Some(text)))
+            preset.is_off.push(false)
+        }
+        i += 2
+    }
+    move preset
+}
+
+fn is_printable(text: str) -> bool {
+    let count: u64 = 0
+    for c in text.chars() {
+        if !kit.unicode.is_printable(c) { return false }
+        count += 1
+    }
+    count <= 4096
+}
+
+fn is_long_flag(name: str) -> bool {
+    if !name.starts_with("--") { return false }
+    let words = name[2..name.len()].clone()
+    for part in words.split("-") {
+        if part.len() == 0 { return false }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !((b >= 97 && b <= 122) || (i > 0 && b >= 48 && b <= 57)) { return false }
+        }
+    }
+    true
+}
+
+fn plain(m: kit.model.Model, node: u32) -> str fails { kit.doc.Stop } {
+    std.text.from_utf8_slice(m.text(node)) catch { _ => fail kit.doc.Stop.Unported { why: "run defaults with half of a surrogate pair" } }
+}
+
+fn preset_path(m: kit.model.Model, node: u32) -> str needs { std.sys.Env } fails { kit.doc.Stop } {
+    if !m.is_text(node) { fail value_error("Run defaults paths must be absolute") }
+    let path = kit.paths.normal(plain(m, node)?)
+    if path.starts_with("~") && path != "~" && !path.starts_with("~/") { fail value_error("Run defaults only expand the current user home") }
+    let whole = kit.paths.expand(path)?
+    if !whole.starts_with("/") { fail value_error("Run defaults paths must be absolute") }
+    whole
+}
+
+fn local(format: str) -> Preset needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    let root = find_checkout()?
+    let part = if format == "solidworks" { "re/solidworks/PlannerCatalog/Sources/FeaturePlan.json" } else { "re/Fusion/PlannerCatalog/Data/Catalog.sqlite" }
+    let catalogue = kit.paths.normal("${root}/${part}")
+    if !kit.paths.is_file(catalogue) { fail value_error("The selected checkout lacks its format catalogue") }
+    Preset { root, output: "${kit.paths.home_folder()?}/.kit/Runs", options: [("--catalogue", .Some(catalogue))], is_off: [false] }
+}
+
+/// 32 hexadecimal digits of a random version 4 UUID.
+pub fn new_identity() -> str needs { std.sys.Random } fails { kit.doc.Stop } {
+    let bytes = kit.paths.random_bytes(16)?
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    kit.model.owned(out)
+}
+
+/// Fills in what `kit run solidworks` and `kit run fusion` leave out.
+pub fn apply(args: Vec<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Random, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    if args.len() < 2 || args[0] != "run" || (args[1] != "solidworks" && args[1] != "fusion") { return args.clone() }
+    let format = args[1].clone()
+    let saved: Option<Preset> = load(format)?
+    let is_local = saved.is_none()
+    let preset = if move saved is .Some(found) { found } else { local(format)? }
+    let names: Vec<str> = []
+    let all: Vec<str> = ["run", "--root", preset.root.clone(), format.clone()]
+    for arg in args[2..args.len()] {
+        all.push(arg.clone())
+        if arg.starts_with("-") { names.push(arg[0..arg.find("=") ?? arg.len()].clone()) }
+    }
+    for name in ["--input", "--pause", "--resume", "--stop", "--help", "-h"] { if has(names, name) { return all } }
+    let picked = has(names, "--catalogue") || has(names, "--${format}-catalogue")
+    for i in 0..preset.options.len() {
+        let name = preset.options[i].0.clone()
+        if has(names, name) || preset.is_off[i] { continue }
+        if picked && (name == "--catalogue" || name == "--${format}-catalogue" || name == "--${format}-sha256") { continue }
+        all.push(name)
+        if preset.options[i].1 is .Some(value) { all.push(value.clone()) }
+    }
+    if !has(names, "--directory") {
+        if is_local { kit.paths.make_private(preset.output)? }
+        all.push("--directory")
+        all.push(kit.paths.normal("${preset.output}/${format}-${new_identity()?}"))
+    }
+    all
+}
+
+fn has(names: Vec<str>, want: str) -> bool {
+    for name in names { if name == want { return true } }
+    false
+}

@@ -1,0 +1,465 @@
+namespace kit.model
+
+/// The ids of each group in `kit.schema.DOCUMENT_GROUPS`, in that order. A value is the node that has the id.
+pub struct Ids { groups: Vec<Index> }
+
+pub const G_CONFIGURATIONS: u64 = 0
+pub const G_PARAMETERS: u64 = 1
+pub const G_PLANES: u64 = 2
+pub const G_SKETCHES: u64 = 3
+pub const G_SELECTIONS: u64 = 4
+pub const G_FEATURES: u64 = 5
+pub const G_BODIES: u64 = 6
+pub const G_MESHES: u64 = 7
+
+pub fn Ids.of(ids: Ids, group: u64) -> view Index from { ids } { ids.groups[group] }
+
+/// Python's `a < b`, `a >= b` and the like for two values, as -1, 0 or 1.
+pub fn Model.compare(m: Model, a: u32, b: u32, op: str) -> i64 fails { kit.doc.Stop } {
+    let x: Option<f64> = m.number(a)
+    let y: Option<f64> = m.number(b)
+    if x is .Some(p) {
+        if y is .Some(q) {
+            if m.cell(a).tag == .Int && m.cell(b).tag == .Int {
+                let i = m.cell(a).at.to_i64()
+                let j = m.cell(b).at.to_i64()
+                return if i < j { -1 } else if i > j { 1 } else { 0 }
+            }
+            if p != p || q != q || p.abs() > 9e15 || q.abs() > 9e15 { fail kit.doc.Stop.Unported { why: "a comparison of extreme numbers" } }
+            return if p < q { -1 } else if p > q { 1 } else { 0 }
+        }
+    }
+    let known = m.is_text(a) && m.is_text(b)
+    if known || m.cell(a).tag == .Big || m.cell(b).tag == .Big || m.cell(a).tag == m.cell(b).tag {
+        fail kit.doc.Stop.Unported { why: "an order of values that are not plain numbers" }
+    }
+    fail type_error("'${op}' not supported between instances of '${m.short_name(a)}' and '${m.short_name(b)}'")
+}
+
+/// Adds the errors Python finds in a group table and returns the ids of each group.
+fn Model.id_groups(m: Model, node: u32, groups: [(u16, str)], mut errors: Errors) -> Ids fails { kit.doc.Stop } {
+    // Python checks the type of every item before it looks at any id.
+    for group in groups {
+        let list = m.get(node, group.0)?
+        let good = m.cell(list).tag == .Tuple
+        if good {
+            for item in m.links_of(list) {
+                let c = m.cell(item)
+                if c.tag != .Record || !kit.schema.HAS_ID[c.kind.to_u64()] { good = false }
+            }
+        }
+        if !good { fail type_error("${kit.schema.NAMES[group.0.to_u64()]} is not an identified model collection") }
+    }
+    let ids = Ids { groups: [] }
+    for group in groups {
+        let items = m.links_of(m.get(node, group.0)?)
+        let index = Index.new()
+        for item in items { let _ = index.add(m, m.get(item, kit.schema.N_ID)?, item)? }
+        if index.count != items.len() { errors.add("duplicate ${group.1} id") }
+        ids.groups.push(move index)
+    }
+    move ids
+}
+
+/// The error text when `AssertValid` refuses a document, and nothing when it accepts it.
+pub fn Model.assert_valid(m: Model, node: u32) fails { kit.doc.Stop } {
+    let errors = Errors.new()
+    m.document_errors(node, mut errors)?
+    if errors.list.len() > 0 { fail failed("CadDocumentValidationError", std.text.join(errors.list, "; ")) }
+}
+
+/// Lists what is wrong with a document, in the order of `GetDocErrors`.
+pub fn Model.document_errors(m: Model, node: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    m.only(node, kit.schema.T_CAD_DOCUMENT)?
+    let caps = m.get(node, kit.schema.N_CAPABILITIES)?
+    let good = m.cell(caps).tag == .FrozenSet
+    if good {
+        for item in m.links_of(caps) {
+            let c = m.cell(item)
+            if c.tag != .Enum || c.kind != kit.schema.E_CAPABILITY { good = false }
+        }
+    }
+    if !good { errors.add("document capabilities must be Capability values") }
+    let ids = m.id_groups(node, kit.schema.DOCUMENT_GROUPS, mut errors)?
+    m.reference_errors(node, ids, mut errors)?
+    ids = m.feature_errors(node, move ids, mut errors)?
+    let brep = m.get(node, kit.schema.N_BREP)?
+    if brep != NULL {
+        if m.is_record(brep, kit.schema.T_BREP_MODEL) { m.brep_errors(brep, ids.of(G_BODIES), mut errors)? } else { errors.add("document B-rep must be a BrepModel") }
+    }
+    let assembly = m.get(node, kit.schema.N_ASSEMBLY)?
+    if assembly != NULL { m.assembly_errors(node, assembly, ids, mut errors)? }
+    if !m.truth(m.get(node, kit.schema.N_CONFIGURATIONS)?) { errors.add("document has no configuration") }
+    if brep == NULL && assembly == NULL {
+        let empty = true
+        for name in [kit.schema.N_FEATURE_TIMELINE, kit.schema.N_PARAMETERS, kit.schema.N_BREP_PAYLOADS, kit.schema.N_MESHES] {
+            if m.truth(m.get(node, name)?) { empty = false }
+        }
+        if empty { errors.add("document has neither parameters, feature history, B-rep, mesh, nor assembly data") }
+    }
+}
+
+fn Model.reference_errors(m: Model, node: u32, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    let parameters = ids.of(G_PARAMETERS)
+    for item in m.items(node, kit.schema.N_CONFIGURATIONS)? {
+        m.only(item, kit.schema.T_CONFIGURATION)?
+        let parent = m.get(item, kit.schema.N_PARENT_ID)?
+        if m.truth(parent) && !ids.of(G_CONFIGURATIONS).has(m, parent)? { errors.add("configuration ${m.id_text(item)?} has missing parent") }
+        for change in m.each(m.get(item, kit.schema.N_OVERRIDES)?, false)? {
+            let id = m.get(change, kit.schema.N_PARAMETER_ID)?
+            if !parameters.has(m, id)? { errors.add("configuration ${m.id_text(item)?} references missing parameter ${m.shown(id)?}") }
+        }
+    }
+    for item in m.items(node, kit.schema.N_PARAMETERS)? {
+        m.only(item, kit.schema.T_PARAMETER)?
+        let expression = m.get(item, kit.schema.N_EXPRESSION)?
+        if !m.truth(expression) { continue }
+        for id in m.each(m.get(expression, kit.schema.N_PARAMETER_IDS)?, false)? {
+            if !parameters.has(m, id)? { errors.add("parameter ${m.id_text(item)?} references missing parameter ${m.shown(id)?}") }
+        }
+    }
+    for item in m.items(node, kit.schema.N_SUPPORT_PLANES)? {
+        m.only(item, kit.schema.T_SUPPORT_PLANE)?
+        let selection = m.get(item, kit.schema.N_SUPPORT_SELECTION_ID)?
+        if m.truth(selection) && !ids.of(G_SELECTIONS).has(m, selection)? { errors.add("plane ${m.id_text(item)?} references missing selection") }
+        let offset = m.get(item, kit.schema.N_OFFSET_PARAMETER_ID)?
+        if m.truth(offset) && !parameters.has(m, offset)? { errors.add("plane ${m.id_text(item)?} references missing offset parameter") }
+    }
+    for item in m.items(node, kit.schema.N_SKETCHES)? {
+        m.only(item, kit.schema.T_SKETCH)?
+        if !ids.of(G_PLANES).has(m, m.get(item, kit.schema.N_SUPPORT_PLANE_ID)?)? { errors.add("sketch ${m.id_text(item)?} references missing plane") }
+        let entities = m.id_index(m.get(item, kit.schema.N_ENTITIES)?, false)?
+        for relation in m.each(m.get(item, kit.schema.N_CONSTRAINTS)?, false)? {
+            for reference in m.each(m.get(relation, kit.schema.N_REFERENCES)?, false)? {
+                let id = m.get(reference, kit.schema.N_ENTITY_ID)?
+                if !entities.has(m, id)? { errors.add("constraint ${m.id_text(relation)?} references missing entity ${m.shown(id)?}") }
+            }
+            let parameter = m.get(relation, kit.schema.N_PARAMETER_ID)?
+            if m.truth(parameter) && !parameters.has(m, parameter)? { errors.add("constraint ${m.id_text(relation)?} references missing parameter") }
+        }
+    }
+}
+
+/// Indexes the items of a tuple by their ids. `is_dict` says whether Python uses a dict here or a set.
+pub fn Model.id_index(m: Model, list: u32, is_dict: bool) -> Index fails { kit.doc.Stop } {
+    let index = Index.new()
+    index.is_dict = is_dict
+    for item in m.each(list, false)? { let _ = index.add(m, m.get(item, kit.schema.N_ID)?, item)? }
+    move index
+}
+
+/// Takes the ids and gives them back, because the checks keep them beside the axis view.
+fn Model.feature_errors(m: Model, node: u32, move ids: Ids, mut errors: Errors) -> Ids fails { kit.doc.Stop } {
+    let steps = m.items(node, kit.schema.N_FEATURE_TIMELINE)?
+    if ids.of(G_FEATURES).count != steps.len() { errors.add("feature ids are not unique") }
+    let orders = Index.new()
+    for step in steps {
+        m.only(step, kit.schema.T_FEATURE_STEP)?
+        let _ = orders.add(m, m.get(step, kit.schema.N_ORDER)?, step)?
+    }
+    if orders.count != steps.len() { errors.add("feature order values are not unique") }
+    let bound = false
+    for step in steps { if m.is_record(m.get(step, kit.schema.N_DEFINITION)?, kit.schema.T_BOUND_PLANE_AXIS) { bound = true } }
+    let axis: Option<AxisView> = if bound { .Some(m.axis_view(node, ids)?) } else { .None }
+    let scope = Scope { document: node, ids: move ids, axis: move axis }
+    for step in steps {
+        m.history_errors(scope, step, mut errors)?
+        m.step_errors(step, scope.ids, mut errors)?
+        m.definition_errors(scope, step, mut errors)?
+    }
+    for body in m.items(node, kit.schema.N_BODIES)? {
+        m.only(body, kit.schema.T_BODY)?
+        if !scope.ids.of(G_FEATURES).has(m, m.get(body, kit.schema.N_FINAL_FEATURE_ID)?)? { errors.add("body ${m.id_text(body)?} references missing final feature") }
+    }
+    let Scope { ids: kept, .. } = move scope
+    move kept
+}
+
+fn Model.step_errors(m: Model, step: u32, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    let sketch = m.get(step, kit.schema.N_SKETCH_ID)?
+    if m.truth(sketch) && !ids.of(G_SKETCHES).has(m, sketch)? { errors.add("feature ${m.id_text(step)?} references missing sketch") }
+    let order = m.get(step, kit.schema.N_ORDER)?
+    for id in m.each(m.get(step, kit.schema.N_INPUT_FEATURE_IDS)?, false)? {
+        let input: Option<u32> = ids.of(G_FEATURES).find(m, id)?
+        if input is .Some(source) {
+            if m.compare(m.get(source, kit.schema.N_ORDER)?, order, ">=")? >= 0 { errors.add("feature ${m.id_text(step)?} has a forward dependency") }
+        } else { errors.add("feature ${m.id_text(step)?} references missing input ${m.shown(id)?}") }
+    }
+    let bodies = m.get(step, kit.schema.NP_OUTPUT_BODY_IDS)?
+    for id in m.each(bodies, false)? {
+        if !ids.of(G_BODIES).has(m, id)? {
+            errors.add("feature ${m.id_text(step)?} references missing output body")
+            break
+        }
+    }
+    if m.truth(bodies) && m.is_str(m.get(step, kit.schema.N_KIND)?, "reference") {
+        errors.add("reference feature ${m.id_text(step)?} cannot produce bodies")
+    }
+    m.missing(step, kit.schema.N_PARAMETER_IDS, ids.of(G_PARAMETERS), "feature ${m.id_text(step)?} references missing parameter", mut errors)?
+    m.missing(step, kit.schema.N_SELECTION_IDS, ids.of(G_SELECTIONS), "feature ${m.id_text(step)?} references missing selection", mut errors)?
+}
+
+struct Assembly { definitions: Index, instances: Index, documents: Index, entities: Index, mates: Index, groups: Index }
+
+fn Model.is_assembly(m: Model, definition: u32) -> bool fails { kit.doc.Stop } { m.is_str(m.get(definition, kit.schema.N_KIND)?, "assembly") }
+
+fn Model.finite_matrix(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    m.only(node, kit.schema.T_MATRIX4)?
+    let values = m.get(node, kit.schema.N_VALUES)?
+    if m.length(values)? != 16 { return false }
+    for value in m.each(values, false)? { if !m.finite(value)? { return false } }
+    true
+}
+
+fn Model.assembly_errors(m: Model, node: u32, assembly: u32, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    m.only(assembly, kit.schema.T_ASSEMBLY_DATA)?
+    let _ = m.id_groups(assembly, kit.schema.ASSEMBLY_GROUPS, mut errors)?
+    let documents = Index.new()
+    documents.is_dict = true
+    for item in m.items(assembly, kit.schema.N_DOCUMENTS)? {
+        m.only(item, kit.schema.T_COMPONENT_DOCUMENT)?
+        let nested = m.get(item, kit.schema.N_DOCUMENT)?
+        if m.is_record(nested, kit.schema.T_CAD_DOCUMENT) { let _ = documents.add(m, m.get(item, kit.schema.N_ID)?, nested)? }
+    }
+    let a = Assembly {
+        definitions: m.id_index(m.get(assembly, kit.schema.N_DEFINITIONS)?, true)?,
+        instances: m.id_index(m.get(assembly, kit.schema.N_INSTANCES)?, true)?,
+        documents: move documents,
+        entities: m.id_index(m.get(assembly, kit.schema.N_MATE_ENTITIES)?, true)?,
+        mates: m.id_index(m.get(assembly, kit.schema.N_MATES)?, true)?,
+        groups: m.id_index(m.get(assembly, kit.schema.N_MATE_GROUPS)?, true)?,
+    }
+    m.graph_errors(assembly, a, mut errors)?
+    for item in m.items(assembly, kit.schema.N_DOCUMENTS)? {
+        let nested = m.get(item, kit.schema.N_DOCUMENT)?
+        if !m.is_record(nested, kit.schema.T_CAD_DOCUMENT) {
+            errors.add("component document ${m.id_text(item)?} does not contain a CadDocument")
+            continue
+        }
+        let inner = Errors.new()
+        m.document_errors(nested, mut inner)?
+        for text in inner.list { errors.add("component document ${m.id_text(item)?}: ${text}") }
+    }
+    m.definition_links(node, assembly, a, ids, mut errors)?
+    m.mesh_errors(node, mut errors)?
+    m.entity_errors(node, assembly, a, ids, mut errors)?
+    m.mate_errors(node, assembly, a, ids, mut errors)?
+    m.group_errors(assembly, a, mut errors)?
+}
+
+fn Model.graph_errors(m: Model, assembly: u32, a: Assembly, mut errors: Errors) fails { kit.doc.Stop } {
+    let root: Option<u32> = a.definitions.find(m, m.get(assembly, kit.schema.N_ROOT_DEFINITION_ID)?)?
+    if root is .Some(definition) {
+        m.only(definition, kit.schema.T_COMPONENT_DEFINITION)?
+        if !m.is_assembly(definition)? { errors.add("assembly root component definition is not an assembly") }
+    } else { errors.add("assembly references missing root component definition") }
+    let edges: Vec<(u32, u32)> = []
+    for item in m.items(assembly, kit.schema.N_INSTANCES)? {
+        m.only(item, kit.schema.T_COMPONENT_INSTANCE)?
+        let child: Option<u32> = a.definitions.find(m, m.get(item, kit.schema.N_DEFINITION_ID)?)?
+        let owner: Option<u32> = a.definitions.find(m, m.get(item, kit.schema.N_OWNER_DEFINITION_ID)?)?
+        if child.is_none() { errors.add("component instance ${m.id_text(item)?} references missing definition") }
+        if owner is .Some(definition) {
+            m.only(definition, kit.schema.T_COMPONENT_DEFINITION)?
+            if !m.is_assembly(definition)? { errors.add("component instance ${m.id_text(item)?} owner is not an assembly") }
+        } else { errors.add("component instance ${m.id_text(item)?} references missing owner definition") }
+        if !m.finite_matrix(m.get(item, kit.schema.N_TRANSFORM)?)? { errors.add("component instance ${m.id_text(item)?} has an invalid transform") }
+        if owner is .Some(from) { if child is .Some(to) { edges.push((from, to)) } }
+    }
+    if has_cycle(edges) { errors.add("component definition graph contains a cycle") }
+}
+
+/// Whether a directed graph has a cycle, found by removing nodes that nothing left points to.
+fn has_cycle(edges: Vec<(u32, u32)>) -> bool {
+    let incoming: Map<u32, u32> = Map.new()
+    let outgoing: Map<u32, Vec<u32>> = Map.new()
+    for edge in edges {
+        incoming.insert(edge.1, (incoming.get_cloned(edge.1) ?? 0) + 1)
+        if !incoming.contains(edge.0) { incoming.insert(edge.0, 0) }
+        let list: Vec<u32> = outgoing.remove(edge.0) ?? []
+        list.push(edge.1)
+        outgoing.insert(edge.0, move list)
+    }
+    let ready: Vec<u32> = []
+    for (k, v) in incoming.entries() { if v == 0 { ready.push(k) } }
+    let done: u64 = 0
+    while done < ready.len() {
+        let list: Vec<u32> = outgoing.remove(ready[done]) ?? []
+        done += 1
+        for to in list {
+            let left = (incoming.get_cloned(to) ?? 1) - 1
+            incoming.insert(to, left)
+            if left == 0 { ready.push(to) }
+        }
+    }
+    done != incoming.len()
+}
+
+fn Model.definition_links(m: Model, node: u32, assembly: u32, a: Assembly, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(assembly, kit.schema.N_DEFINITIONS)? {
+        m.only(item, kit.schema.T_COMPONENT_DEFINITION)?
+        for id in m.each(m.get(item, kit.schema.N_MESH_IDS)?, false)? {
+            if !ids.of(G_MESHES).has(m, id)? { errors.add("component definition ${m.id_text(item)?} references missing mesh ${m.shown(id)?}") }
+        }
+        let document_id = m.get(item, kit.schema.N_DOCUMENT_ID)?
+        let nested: Option<u32> = a.documents.find(m, document_id)?
+        if m.truth(document_id) && nested.is_none() {
+            errors.add("component definition ${m.id_text(item)?} references missing document")
+            continue
+        }
+        let own = Index.new()
+        if nested is .Some(target) { own = m.id_index(m.get(target, kit.schema.N_BODIES)?, false)? }
+        for id in m.each(m.get(item, kit.schema.N_BODY_IDS)?, false)? {
+            let known = if nested.is_some() { own.has(m, id)? } else { ids.of(G_BODIES).has(m, id)? }
+            if !known { errors.add("component definition ${m.id_text(item)?} references missing body ${m.shown(id)?}") }
+        }
+    }
+    let _ = node
+}
+
+fn Model.points_ok(m: Model, points: [u32]) -> bool fails { kit.doc.Stop } {
+    for point in points { if !m.finite_fields(point, [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z])? { return false } }
+    true
+}
+
+fn Model.mesh_errors(m: Model, node: u32, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(node, kit.schema.N_MESHES)? {
+        m.only(item, kit.schema.T_MESH)?
+        let vertices = m.get(item, kit.schema.N_VERTICES)?
+        let normals = m.get(item, kit.schema.N_NORMALS)?
+        if !m.points_ok(m.each(vertices, false)?)? { errors.add("mesh ${m.id_text(item)?} contains a non-finite vertex") }
+        let count = m.length(vertices)?
+        if m.truth(normals) && m.length(normals)? != count { errors.add("mesh ${m.id_text(item)?} has a mismatched normal count") }
+        if !m.points_ok(m.each(normals, false)?)? { errors.add("mesh ${m.id_text(item)?} contains a non-finite normal") }
+        for triangle in m.each(m.get(item, kit.schema.N_TRIANGLES)?, false)? {
+            let good = true
+            for corner in m.each(triangle, false)? {
+                let c = m.cell(corner)
+                // A negative index has its top bit set, so one comparison covers both ends.
+                if c.tag != .Int || c.at >= count { good = false }
+            }
+            if !good {
+                errors.add("mesh ${m.id_text(item)?} contains an invalid triangle")
+                break
+            }
+        }
+    }
+}
+
+/// The document that a component definition describes, or `None` when it names one that is missing.
+fn Model.target(m: Model, node: u32, a: Assembly, definition: Option<u32>) -> Option<u32> fails { kit.doc.Stop } {
+    if definition is .Some(d) {
+        let id = m.get(d, kit.schema.N_DOCUMENT_ID)?
+        if m.truth(id) { return a.documents.find(m, id)? }
+    }
+    .Some(node)
+}
+
+/// The ids of one group in a target document.
+fn Model.target_has(m: Model, node: u32, target: u32, ids: Ids, group: u64, name: u16, id: u32) -> bool fails { kit.doc.Stop } {
+    if target == node { return ids.of(group).has(m, id)? }
+    let index = m.id_index(m.get(target, name)?, false)?
+    index.has(m, id)?
+}
+
+fn Model.entity_errors(m: Model, node: u32, assembly: u32, a: Assembly, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(assembly, kit.schema.N_MATE_ENTITIES)? {
+        m.only(item, kit.schema.T_MATE_ENTITY)?
+        let current = m.get(item, kit.schema.N_OWNER_DEFINITION_ID)?
+        if !a.definitions.has(m, current)? {
+            errors.add("mate entity ${m.id_text(item)?} references missing owner definition")
+            continue
+        }
+        let good = true
+        for id in m.each(m.get(item, kit.schema.N_INSTANCE_PATH)?, false)? {
+            let found: Option<u32> = a.instances.find(m, id)?
+            if found is .Some(instance) {
+                if m.same(m.get(instance, kit.schema.N_OWNER_DEFINITION_ID)?, current) {
+                    current = m.get(instance, kit.schema.N_DEFINITION_ID)?
+                    continue
+                }
+                errors.add("mate entity ${m.id_text(item)?} has a disconnected instance path")
+            } else { errors.add("mate entity ${m.id_text(item)?} references missing instance ${m.shown(id)?}") }
+            good = false
+            break
+        }
+        let frame = m.get(item, kit.schema.N_FRAME)?
+        if frame != NULL && !m.finite_matrix(frame)? { errors.add("mate entity ${m.id_text(item)?} has an invalid frame") }
+        let radius = m.get(item, kit.schema.N_RADIUS)?
+        if radius != NULL {
+            let numeric = m.is_plain_number(radius) || m.is_bool(radius)
+            if !numeric || !m.good_tolerance(radius)? { errors.add("mate entity ${m.id_text(item)?} has an invalid radius") }
+        }
+        let selection = m.get(item, kit.schema.N_SELECTION_ID)?
+        if !m.truth(selection) || !good { continue }
+        let target: Option<u32> = m.target(node, a, a.definitions.find(m, current)?)?
+        if target is .Some(document) {
+            if !m.target_has(node, document, ids, G_SELECTIONS, kit.schema.N_SELECTIONS, selection)? {
+                errors.add("mate entity ${m.id_text(item)?} references missing selection")
+            }
+        }
+    }
+}
+
+fn Model.mate_errors(m: Model, node: u32, assembly: u32, a: Assembly, ids: Ids, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(assembly, kit.schema.N_MATES)? {
+        m.only(item, kit.schema.T_MATE_CONSTRAINT)?
+        let owner = m.get(item, kit.schema.N_OWNER_DEFINITION_ID)?
+        let definition: Option<u32> = a.definitions.find(m, owner)?
+        if definition.is_none() { errors.add("mate ${m.id_text(item)?} references missing owner definition") }
+        let entities = m.get(item, kit.schema.N_ENTITY_IDS)?
+        if !m.truth(entities) { errors.add("mate ${m.id_text(item)?} has no entities") }
+        for id in m.each(entities, false)? {
+            let entity: Option<u32> = a.entities.find(m, id)?
+            if entity is .Some(e) {
+                if !m.same(m.get(e, kit.schema.N_OWNER_DEFINITION_ID)?, owner) { errors.add("mate ${m.id_text(item)?} references entity from another assembly") }
+            } else { errors.add("mate ${m.id_text(item)?} references missing entity ${m.shown(id)?}") }
+        }
+        let target: Option<u32> = m.target(node, a, definition)?
+        if target is .Some(document) {
+            for id in m.each(m.get(item, kit.schema.N_PARAMETER_IDS)?, false)? {
+                if !m.target_has(node, document, ids, G_PARAMETERS, kit.schema.N_PARAMETERS, id)? {
+                    errors.add("mate ${m.id_text(item)?} references missing parameter ${m.shown(id)?}")
+                }
+            }
+        }
+    }
+}
+
+fn Model.group_errors(m: Model, assembly: u32, a: Assembly, mut errors: Errors) fails { kit.doc.Stop } {
+    let groups = m.items(assembly, kit.schema.N_MATE_GROUPS)?
+    for item in groups {
+        m.only(item, kit.schema.T_MATE_GROUP)?
+        let owner = m.get(item, kit.schema.N_OWNER_DEFINITION_ID)?
+        if !a.definitions.has(m, owner)? { errors.add("mate group ${m.id_text(item)?} references missing owner definition") }
+        let parent = m.get(item, kit.schema.N_PARENT_GROUP_ID)?
+        if m.truth(parent) {
+            let found: Option<u32> = a.groups.find(m, parent)?
+            if found is .Some(group) {
+                if !m.same(m.get(group, kit.schema.N_OWNER_DEFINITION_ID)?, owner) { errors.add("mate group ${m.id_text(item)?} has a parent in another assembly") }
+            } else { errors.add("mate group ${m.id_text(item)?} references missing parent") }
+        }
+        for id in m.each(m.get(item, kit.schema.N_MATE_IDS)?, false)? {
+            let found: Option<u32> = a.mates.find(m, id)?
+            if found is .Some(mate) {
+                if !m.same(m.get(mate, kit.schema.N_OWNER_DEFINITION_ID)?, owner) { errors.add("mate group ${m.id_text(item)?} contains mate from another assembly") }
+            } else { errors.add("mate group ${m.id_text(item)?} references missing mate ${m.shown(id)?}") }
+        }
+    }
+    for item in groups {
+        let seen = Index.new()
+        let current = item
+        while true {
+            let parent = m.get(current, kit.schema.N_PARENT_GROUP_ID)?
+            if !m.truth(parent) { break }
+            let id = m.get(current, kit.schema.N_ID)?
+            if seen.has(m, id)? {
+                errors.add("mate group graph contains a cycle")
+                break
+            }
+            let _ = seen.add(m, id, current)?
+            let next: Option<u32> = a.groups.find(m, parent)?
+            if next is .Some(group) { current = group } else { break }
+        }
+    }
+}

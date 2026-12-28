@@ -1,0 +1,535 @@
+namespace kit.model
+
+pub const FEATURE: u8 = 1
+pub const CURVE: u8 = 2
+pub const PCURVE: u8 = 3
+pub const SURFACE: u8 = 4
+
+fn value_error(message: str) -> kit.doc.Stop { failed("ValueError", message) }
+
+fn type_error(message: str) -> kit.doc.Stop { failed("TypeError", message) }
+
+/// Python's `isinstance` with one of the base classes above.
+pub fn Model.in_family(m: Model, node: u32, family: u8) -> bool {
+    let c = m.cells[node.to_u64()]
+    c.tag == .Record && kit.schema.FAMILY[c.kind.to_u64()] == family
+}
+
+/// The class name that Python's builtin functions show.
+pub fn Model.short_name(m: Model, node: u32) -> str {
+    let name = m.type_name(node)
+    let at = name.len()
+    while at > 0 && name.byte(at - 1) != 46 { at -= 1 }
+    name[at..].clone()
+}
+
+/// Keeps what Python gets when it loops over text, bytes or a mapping in a tuple field, for `each`.
+fn Model.add_spread(mut m: Model, node: u32) {
+    let c = m.cells[node.to_u64()]
+    let items: Vec<u32> = []
+    match c.tag {
+        .Text | .Enum => {
+            let from: u64 = 0
+            while from < c.size.to_u64() {
+                let end = from + 1
+                {
+                    let d = m.text(node)
+                    while end < d.len() && d[end] >= 128 && d[end] < 192 { end += 1 }
+                }
+                items.push(m.add(Cell { tag: .Text, size: (end - from).to_u32(), at: c.at + from }))
+                from = end
+            }
+        }
+        .Bytes => { for b in unbase64(m.text(node)) { items.push(m.add_int(b.to_i64())) } }
+        .Map => { for i in 0..c.size.to_u64() { items.push(m.links[c.at + i * 2]) } }
+        _ => return,
+    }
+    let at = m.links.len()
+    push_links(mut m.links, items)
+    m.spreads.push(Spread { node, at, size: items.len() })
+}
+
+/// The items Python gets when it loops over a value, or its error for a value that is no container.
+pub fn Model.each(m: Model, node: u32, spread: bool) -> [u32] from { m } fails { kit.doc.Stop } {
+    match m.cells[node.to_u64()].tag {
+        .Tuple | .List => m.links_of(node),
+        .Set | .FrozenSet => {
+            if m.links_of(node).len() > 1 { fail kit.doc.Stop.Unported { why: "a loop over a set in Python's own order" } }
+            m.links_of(node)
+        }
+        .Text | .Enum | .Map | .Bytes => {
+            if !m.truth(node) { return m.links[0..0] }
+            for item in m.spreads { if item.node == node { return m.links[item.at..item.at + item.size] } }
+            fail kit.doc.Stop.Unported { why: "a document with a ${m.type_name(node)} where a tuple belongs" }
+        }
+        _ => {
+            let name = m.short_name(node)
+            fail type_error(if spread { "Value after * must be an iterable, not ${name}" } else { "'${name}' object is not iterable" })
+        }
+    }
+}
+
+/// Python's `len`.
+pub fn Model.length(m: Model, node: u32) -> u64 fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Tuple | .List | .Set | .FrozenSet | .Map => c.size.to_u64(),
+        .Text | .Enum => {
+            let count: u64 = 0
+            for b in m.text(node) { if b < 128 || b >= 192 { count += 1 } }
+            count
+        }
+        .Bytes => {
+            let d = m.text(node)
+            let pads = d.len() - d.find_byte(0, d.len(), 61)
+            d.len() / 4 * 3 - pads
+        }
+        _ => fail type_error("object of type '${m.short_name(node)}' has no len()"),
+    }
+}
+
+/// Whether every node is text that is not blank.
+pub fn Model.all_ink(m: Model, nodes: [u32]) -> bool {
+    for node in nodes { if !m.is_text(node) || !has_ink(m.text(node)) { return false } }
+    true
+}
+
+/// Whether Python's `set` of these nodes keeps them all.
+pub fn Model.distinct(m: Model, nodes: [u32]) -> bool fails { kit.doc.Stop } {
+    for node in nodes { m.check_hash(node, false)? }
+    if nodes.len() > 12 {
+        let seen = Index.new()
+        for node in nodes { if !seen.add(m, node, node)? { return false } }
+        return true
+    }
+    for i in 1..nodes.len() { if m.has(nodes[..i], nodes[i]) { return false } }
+    true
+}
+
+/// Fails as Python does when a set or a mapping cannot hold a value.
+pub fn Model.check_hash(m: Model, node: u32, as_key: bool) fails { kit.doc.Stop } {
+    if m.is_text(node) { return }
+    if m.unhashable(node) is .Some(inner) {
+        fail type_error("cannot use '${m.type_name(node)}' as a ${if as_key { "dict key" } else { "set element" }} (unhashable type: '${inner}')")
+    }
+}
+
+/// A number as Python's math functions take it. `None` means the value is an integer past every float.
+pub fn Model.real(m: Model, node: u32) -> f64 fails { kit.doc.Stop } {
+    let known: Option<f64> = m.number(node)
+    if known is .Some(x) { return x }
+    if m.cells[node.to_u64()].tag != .Big { fail type_error("must be real number, not ${m.short_name(node)}") }
+    let d = m.text(node)
+    if d.len() > 308 { fail crash("an integer too large for a float") }
+    std.num.parse_f64_bytes(d) catch { _ => fail crash("an integer that Blood cannot read") }
+}
+
+/// Python's `isfinite`.
+pub fn Model.finite(m: Model, node: u32) -> bool fails { kit.doc.Stop } { std.f64.is_finite(m.real(node)?) }
+
+/// Whether the type is exactly `float` or `int`, which leaves out booleans.
+pub fn Model.is_plain_number(m: Model, node: u32) -> bool {
+    let tag = m.cells[node.to_u64()].tag
+    tag == .Int || tag == .Big || tag == .Real
+}
+
+/// Whether a value is a plain number within the range of a float.
+pub fn Model.in_range(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Int => true,
+        .Real => std.f64.is_finite(std.f64.from_bits(c.at)),
+        .Big => {
+            let d = m.text(node)
+            let size = if d[0] == 45 { d.len() - 1 } else { d.len() }
+            if size == 309 { fail crash("an integer at the edge of the float range") }
+            size < 309
+        }
+        _ => false,
+    }
+}
+
+/// Python's `math.hypot` for three finite numbers.
+pub fn hypot(x: f64, y: f64, z: f64) -> f64 {
+    let v = [x.abs(), y.abs(), z.abs()]
+    let most = std.f64.max(v[0], std.f64.max(v[1], v[2]))
+    if most == 0.0 { return 0.0 }
+    if !std.f64.is_finite(most) { return most }
+    if most < 2.2250738585072014e-308 {
+        let tiny = 2.2250738585072014e-308
+        return tiny * hypot(v[0] / tiny, v[1] / tiny, v[2] / tiny)
+    }
+    // `most` is in [2**(e-1), 2**e), so the scale is 2**-e.
+    let e = ((most.to_bits() >> 52) & 2047).to_i64() - 1022
+    let half = std.f64.from_bits((1023 - e / 2).to_u64() << 52)
+    let rest = std.f64.from_bits((1023 - (e - e / 2)).to_u64() << 52)
+    let sum = 1.0
+    let low = 0.0
+    let lower = 0.0
+    for i in 0..3u64 {
+        let s = v[i] * half * rest
+        let p = s * s
+        low += std.f64.fma(s, s, -p)
+        let next = sum + p
+        lower += (sum - next) + p
+        sum = next
+    }
+    let h = (sum - 1.0 + (low + lower)).sqrt()
+    let p = -h * h
+    low += std.f64.fma(-h, h, -p)
+    let next = sum + p
+    lower += (sum - next) + p
+    let left = next - 1.0 + (low + lower)
+    h += left / (2.0 * h)
+    h / half / rest
+}
+
+/// The three coordinates of a `Vector3`, which must be finite plain numbers.
+pub fn Model.vector(m: Model, node: u32, not_vector: str, not_finite: str) -> [f64; 3] fails { kit.doc.Stop } {
+    if !m.is_record(node, kit.schema.T_VECTOR3) { fail value_error(not_vector) }
+    let links = m.links_of(node)
+    for i in 0..3u64 { if !m.in_range(links[i])? { fail value_error(not_finite) } }
+    [m.real(links[0])?, m.real(links[1])?, m.real(links[2])?]
+}
+
+pub fn Model.ext_vector(m: Model, node: u32) -> [f64; 3] fails { kit.doc.Stop } {
+    m.vector(node, "plane extrusion requires a spatial vector", "plane extrusion vectors must contain finite numbers")?
+}
+
+fn is_unit(v: [f64; 3]) -> bool { (hypot(v[0], v[1], v[2]) - 1.0).abs() <= 1e-9 }
+
+pub fn Model.ext_axis(m: Model, node: u32) -> [f64; 3] fails { kit.doc.Stop } {
+    let v = m.ext_vector(node)?
+    if !is_unit(v) { fail value_error("plane extrusion direction must be a unit vector") }
+    v
+}
+
+pub struct Frame { origin: [f64; 3], normal: [f64; 3] }
+
+/// The origin and normal of an orthonormal, right-handed `Transform`.
+pub fn Model.ext_frame(m: Model, node: u32) -> Frame fails { kit.doc.Stop } {
+    if !m.is_record(node, kit.schema.T_TRANSFORM) { fail value_error("plane extrusion requires a typed plane frame") }
+    let origin = m.ext_vector(m.get(node, kit.schema.N_ORIGIN)?)?
+    let a = m.ext_axis(m.get(node, kit.schema.N_X_AXIS)?)?
+    let b = m.ext_axis(m.get(node, kit.schema.N_Y_AXIS)?)?
+    let n = m.ext_axis(m.get(node, kit.schema.N_Z_AXIS)?)?
+    let cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    let wrong = dot(a, b).abs() > 1e-9
+    for i in 0..3u64 { if (cross[i] - n[i]).abs() > 1e-9 { wrong = true } }
+    if wrong { fail value_error("plane extrusion requires orthonormal right handed plane frames") }
+    Frame { origin, normal: n }
+}
+
+/// Python's `sum` of three products, which keeps the rounding error of each step and adds it at the end.
+pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { sum3(a[0] * b[0], a[1] * b[1], a[2] * b[2]) }
+
+pub fn sum3(x: f64, y: f64, z: f64) -> f64 {
+    let sum = 0.0
+    let lost = 0.0
+    for v in [x, y, z] {
+        let next = sum + v
+        if sum.abs() >= v.abs() { lost += (sum - next) + v } else { lost += (v - next) + sum }
+        sum = next
+    }
+    if lost != 0.0 && std.f64.is_finite(lost) { sum + lost } else { sum }
+}
+
+fn Model.check_axis(m: Model, origin: u32, direction: u32) fails { kit.doc.Stop } {
+    let vectors = "revolution axis requires spatial vectors"
+    let finite = "revolution axis must contain finite numbers"
+    if !m.is_record(origin, kit.schema.T_VECTOR3) { fail value_error(vectors) }
+    let v = m.vector(direction, vectors, finite)?
+    let _ = m.vector(origin, vectors, finite)?
+    if !is_unit(v) { fail value_error("revolution axis direction must have unit length") }
+}
+
+fn Model.is_one_of(m: Model, node: u32, words: [str]) -> bool {
+    for word in words { if m.is_str(node, word) { return true } }
+    false
+}
+
+/// The checks a record's constructor makes after it has all its fields.
+pub fn Model.check_new(m: Model, kind: u16, node: u32) fails { kit.doc.Stop } {
+    let family = kit.schema.FAMILY[kind.to_u64()]
+    if family == 0 {
+        match kind {
+            kit.schema.T_FEATURE_STEP => m.new_step(node)?,
+            kit.schema.T_BREP_PAYLOAD => m.new_payload(node)?,
+            kit.schema.T_MATERIAL_RECORD => m.new_material(node)?,
+            _ => {}
+        }
+        return
+    }
+    if family != FEATURE {
+        if !m.is_text(m.get(node, kit.schema.N_ID)?) { fail type_error("B-rep entity id must be a string") }
+        return
+    }
+    // Every feature definition below lists its fields in the order of the schema.
+    let f = m.links_of(node)
+    match kind {
+        kit.schema.T_ANGULAR_REVOLVE => m.new_angular(f)?,
+        kit.schema.T_BOUND_CONSTRUCTION_PLANE => {
+            if !m.is_one_of(f[3], ["offset", "angle"]) { fail value_error("unsupported construction plane method") }
+            if !m.all_ink(f[0..3]) || m.same(f[1], f[2]) { fail value_error("construction plane requires distinct parameter bindings") }
+            let frame = m.ext_frame(f[4]) catch {
+                e => {
+                    if e is .Failed { kind: name, message: _ } {
+                        if name == "ValueError" { fail value_error("construction plane reference frame is invalid") }
+                    }
+                    fail e
+                }
+            }
+            let _ = frame
+        }
+        kit.schema.T_BOUND_HOLE => m.new_hole(f)?,
+        kit.schema.T_BOUND_MOVE => m.new_move(f)?,
+        kit.schema.T_BOUND_PLANE_AXIS => {
+            if !m.all_ink(f) || m.same(f[0], f[1]) || m.same(f[2], f[3]) {
+                fail value_error("bound plane axis requires distinct plane and extent roles")
+            }
+        }
+        kit.schema.T_BOUND_SCALE => m.new_scale(f)?,
+        kit.schema.T_DISTANCE_CUT => {
+            if !m.is_record(f[0], kit.schema.T_DISTANCE_EXTRUDE) { fail value_error("distance cut requires a live distance extrusion") }
+            if m.cell(f[1]).tag != .Tuple || !m.truth(f[1]) { fail value_error("distance cut requires explicit body operands") }
+            let bodies = m.links_of(f[1])
+            if !m.all_ink(bodies) || !m.distinct(bodies)? { fail value_error("distance cut body operands must be distinct nonempty identities") }
+        }
+        kit.schema.T_DISTANCE_EXTRUDE => m.new_distance(f)?,
+        kit.schema.T_FACE_OFFSET => if !m.all_ink(f) { fail value_error("face offset operand identities must be nonempty text") },
+        kit.schema.T_OFFSET_PLANE => {
+            if !m.all_ink(f) || m.same(f[0], f[1]) { fail value_error("offset plane requires distinct plane identities and a control") }
+        }
+        kit.schema.T_PLANE_EXTRUDE => m.new_plane_extrude(f)?,
+        kit.schema.T_PLANE_INTERSECTION_AXIS => {
+            if !m.all_ink(f[0..2]) || m.same(f[0], f[1]) { fail value_error("plane axis requires two distinct nonempty selection ids") }
+            let _ = m.axis_line(f[2], f[3])?
+        }
+        kit.schema.T_PLANE_REVOLVE => m.new_plane_revolve(f)?,
+        kit.schema.T_RADIUS_FILLET => {
+            if !m.all_ink(f[0..3]) { fail value_error("radius fillet requires nonempty selection and parameter ids") }
+            if m.same(f[1], f[2]) { fail value_error("radius fillet parameter roles must be distinct") }
+            if !m.is_bool(f[3]) || !m.is_bool(f[4]) { fail value_error("radius fillet propagation and corner modes must be boolean") }
+        }
+        kit.schema.T_SCOPED_EXTRUSION_FEATURE => m.new_scoped(f)?,
+        kit.schema.T_THIN_EXTRUDE => {
+            if !m.all_ink(f[0..4]) || !m.distinct(f[0..3])? { fail value_error("thin extrusion requires distinct nonempty control identities") }
+            let mode = m.cell(f[4])
+            if mode.tag != .Int || mode.at > 2 { fail value_error("thin extrusion wall mode is unsupported") }
+            if !m.is_bool(f[5]) { fail value_error("thin extrusion axial reversal must be boolean") }
+        }
+        _ => {}
+    }
+}
+
+pub fn Model.is_bool(m: Model, node: u32) -> bool {
+    let tag = m.cells[node.to_u64()].tag
+    tag == .True || tag == .False
+}
+
+fn Model.new_step(m: Model, node: u32) fails { kit.doc.Stop } {
+    let definition = m.get(node, kit.schema.N_DEFINITION)?
+    if m.cell(definition).tag != .Null && !m.in_family(definition, FEATURE) { fail type_error("feature definition must implement FeatureDefinition") }
+    let bodies = m.get(node, kit.schema.NP_OUTPUT_BODY_IDS)?
+    if m.cell(bodies).tag != .Tuple { fail value_error("feature output body ids must be an immutable tuple") }
+    let ids = m.links_of(bodies)
+    if !m.all_ink(ids) || !m.distinct(ids)? { fail value_error("feature output body ids must be distinct nonempty identities") }
+}
+
+fn is_letter_or_digit(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn extension_error(d: [u8]) -> str {
+    if d.len() < 2 || d[0] != 46 || !is_letter_or_digit(d[1]) { return "payload file extension must start with a period" }
+    for b in d[1..] {
+        if !is_letter_or_digit(b) && b != 46 && b != 95 && b != 45 { return "payload file extension contains an invalid character" }
+    }
+    if d[d.len() - 1] == 46 { "payload file extension contains an invalid character" } else { "" }
+}
+
+fn Model.new_payload(m: Model, node: u32) fails { kit.doc.Stop } {
+    let role = m.cell(m.get(node, kit.schema.N_ROLE)?)
+    if role.tag != .Enum || role.kind != kit.schema.E_PAYLOAD_ROLE { fail type_error("payload role must be a PayloadRole") }
+    let extension = m.get(node, kit.schema.N_FILE_EXTENSION)?
+    let why = if m.is_text(extension) { extension_error(m.text(extension)) } else { "payload file extension must start with a period" }
+    if why != "" { fail value_error(why) }
+}
+
+fn Model.new_material(m: Model, node: u32) fails { kit.doc.Stop } {
+    let id = m.get(node, kit.schema.NP_ENTITY_ID)?
+    let name = m.get(node, kit.schema.NP_ENTITY_NAME)?
+    if !m.truth(id) || !m.truth(name) { fail value_error("material identity and name must be nonempty") }
+    let density = m.get(node, kit.schema.NP_DENSITY)?
+    if m.is_bool(density) || !m.finite(density)? || m.real(density)? <= 0.0 { fail value_error("material density must be positive finite kg/m³") }
+    let color = m.get(node, kit.schema.NP_COLOR_VALUE)?
+    let wrong = m.length(color)? != 4
+    if !wrong {
+        for channel in m.each(color, false)? {
+            if !m.is_plain_number(channel) || !m.finite(channel)? || m.real(channel)? < 0.0 || m.real(channel)? > 1.0 { wrong = true }
+            if wrong { break }
+        }
+    }
+    if wrong { fail value_error("material color must contain four finite channels between zero and one") }
+}
+
+fn Model.new_angular(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    m.check_axis(f[2], f[3])?
+    let mode = f[4]
+    if !m.is_one_of(mode, ["one_sided", "two_sided", "symmetric", "symmetric_full"]) { fail value_error("angular revolution has an invalid side mode") }
+    let alone = f[5] == NULL
+    if m.is_one_of(mode, ["one_sided", "symmetric_full"]) != alone { fail value_error("angular revolution side mode and against parameter disagree") }
+    if !m.all_ink(f[0..2]) || (!alone && !m.all_ink(f[5..6])) {
+        fail value_error("angular revolution selection and parameter ids must be nonempty text")
+    }
+    if m.same(f[1], f[5]) { fail value_error("angular revolution angle parameters must be distinct") }
+}
+
+fn Model.new_hole(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    let picks = m.each(f[3], true)?.to_vec()
+    picks.push(f[4])
+    picks.push(f[5])
+    if !m.is_str(f[7], "blind") || !m.is_str(f[8], "non_associative_point") {
+        fail value_error("bound hole supports only explicit blind nonassociative point placement")
+    }
+    if !m.distinct(f[0..3])? || !m.truth(f[3]) || !m.distinct(picks)? || !m.all_ink(f[0..3]) || !m.all_ink(picks) {
+        fail value_error("bound hole requires distinct nonempty control and selection identities")
+    }
+}
+
+fn Model.new_move(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    if !m.is_str(f[2], "design") || f[3] != FALSE { fail value_error("bound move supports only design space in place translation") }
+    let wrong = m.length(f[0])? != 3 || !m.distinct(m.each(f[0], false)?)? || !m.truth(f[1])
+    if wrong || !m.distinct(m.each(f[1], false)?)? || !m.all_ink(m.each(f[0], false)?) || !m.all_ink(m.each(f[1], false)?) {
+        fail value_error("bound move requires three distinct controls and body picks")
+    }
+}
+
+fn Model.new_scale(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    let picks: Vec<u32> = [f[1]]
+    push_links(mut picks, m.each(f[2], true)?)
+    let factors = m.each(f[0], true)?
+    if !m.all_ink(factors) || !m.all_ink(picks) { fail value_error("scale input identities must be nonempty text") }
+    if (factors.len() != 1 && factors.len() != 3) || !m.distinct(factors)? {
+        fail value_error("scale requires one uniform or three distinct axis parameters")
+    }
+    if !m.truth(f[2]) || !m.distinct(picks)? { fail value_error("scale requires a center and distinct body selections") }
+}
+
+fn Model.new_distance(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    let along = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_ALONG_PARAMETER_ID)
+    let mode = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_SIDE_MODE)
+    let against = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_AGAINST_PARAMETER_ID)
+    let start = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_START_OFFSET_ID)
+    let taper = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_TAPER_PARAMETER_ID)
+    let second = m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_SECOND_TAPER_ID)
+    let unit = "distance extrusion direction must be a finite unit vector"
+    let v = m.vector(m.get_slot(f, kit.schema.T_DISTANCE_EXTRUDE, kit.schema.NP_DIRECTION), "distance extrusion requires a spatial direction", unit)?
+    if !is_unit(v) { fail value_error(unit) }
+    if !m.is_one_of(mode, ["one_sided", "two_sided", "symmetric_full", "symmetric_half"]) { fail value_error("distance extrusion has an invalid side mode") }
+    let two = m.is_str(mode, "two_sided")
+    if two != (against != NULL) { fail value_error("distance extrusion side mode and against parameter disagree") }
+    if second != NULL && (m.is_str(mode, "one_sided") || (!two && !m.same(second, taper))) {
+        fail value_error("distance extrusion side mode and second taper disagree")
+    }
+    let ids: Vec<u32> = [along]
+    for node in [against, start, taper, if two { second } else { NULL }] { if node != NULL { ids.push(node) } }
+    if !m.all_ink(ids) { fail value_error("distance extrusion parameter ids must be nonempty text") }
+    if !m.distinct(ids)? { fail value_error("distance extrusion parameter roles must be distinct") }
+}
+
+fn Model.get_slot(_m: Model, f: [u32], kind: u16, name: u16) -> u32 { f[slot(kind, name) ?? 0] }
+
+fn Model.new_plane_extrude(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    let _ = m.ext_axis(f[1])?
+    if !m.is_one_of(f[2], ["start", "end"]) { fail value_error("plane extrusion has an invalid limit role") }
+    if m.is_str(f[2], "start") != (f[4] != NULL) { fail value_error("plane extrusion limit role and length parameter disagree") }
+    let ids: Vec<u32> = [f[3]]
+    for node in f[4..6] { if node != NULL { ids.push(node) } }
+    if !m.all_ink(f[0..1]) || !m.all_ink(ids) { fail value_error("plane extrusion selection and parameter ids must be nonempty text") }
+    if !m.distinct(ids)? { fail value_error("plane extrusion parameter roles must be distinct") }
+}
+
+pub struct AxisLine { start: [f64; 3], end: [f64; 3], direction: [f64; 3] }
+
+pub fn Model.axis_line(m: Model, start: u32, end: u32) -> AxisLine fails { kit.doc.Stop } {
+    let why = "plane axis endpoints require finite spatial coordinates"
+    let a = m.vector(start, why, why)?
+    let b = m.vector(end, why, why)?
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
+    let length = hypot(d[0], d[1], d[2])
+    if !std.f64.is_finite(length) || length <= 0.0 { fail value_error("plane axis requires distinct endpoints with a finite span") }
+    AxisLine { start: a, end: b, direction: [d[0] / length, d[1] / length, d[2] / length] }
+}
+
+fn Model.new_plane_revolve(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    let planes = m.cell(f[1])
+    if planes.tag != .Tuple || (planes.size != 1 && planes.size != 2) { fail value_error("plane revolution requires one or two plane selections") }
+    let picks: Vec<u32> = [f[0]]
+    push_links(mut picks, m.links_of(f[1]))
+    if !m.all_ink(picks) { fail value_error("plane revolution selection ids must be nonempty text") }
+    if !m.distinct(picks)? { fail value_error("plane revolution axis and plane selections must be distinct") }
+    m.check_axis(f[2], f[3])?
+    if !m.in_range(f[4])? || !m.in_range(f[5])? { fail value_error("plane revolution angles must be finite numbers") }
+    let turn = m.real(f[5])? - m.real(f[4])?
+    if !(turn > 0.0 && turn < 6.283185307179586) { fail value_error("plane revolution requires an increasing partial turn") }
+}
+
+fn Model.new_scoped(m: Model, f: [u32]) fails { kit.doc.Stop } {
+    if !m.is_record(f[0], kit.schema.T_EXTRUSION_FEATURE) { fail value_error("scoped extrusion requires an extrusion definition") }
+    for bodies in f[2..4] {
+        if m.cell(bodies).tag != .Tuple || !m.all_ink(m.links_of(bodies)) { fail value_error("scope body IDs must be a tuple of nonempty text") }
+        if !m.distinct(m.links_of(bodies))? { fail value_error("scope body IDs must be distinct within each list") }
+    }
+    if m.is_str(f[1], "all_applicable") {
+        if m.truth(f[2]) { fail value_error("all-applicable scope cannot carry explicit body IDs") }
+        return
+    }
+    if !m.is_str(f[1], "explicit") || !m.truth(f[2]) { fail value_error("explicit scope requires selected body IDs") }
+    for body in m.links_of(f[3]) {
+        if !m.has(m.links_of(f[2]), body) { fail value_error("explicit scope affected bodies must be selected") }
+    }
+}
+
+/// Whether one of the words joined by `|` is `word`. No words means any.
+fn among(words: str, word: str) -> bool {
+    if words == "" { return true }
+    for item in words.split("|") { if item == word { return true } }
+    false
+}
+
+/// Gives a payload from an old document the role and extension that it lacks.
+fn Loader.migrate_payload(mut l: Loader, from: u64, base: u64, role: bool, extension: bool) fails { kit.doc.Stop } {
+    let kind = kit.schema.T_BREP_PAYLOAD
+    let texts: Vec<str> = []
+    for item in [("FormatId", "format_id"), ("EntityKind", "kind"), ("SchemaText", "schema"), ("SourceStream", "source_stream")] {
+        let first: Option<u32> = l.find(base, item.0)
+        let second: Option<u32> = l.find(base, item.1)
+        if first.is_some() && second.is_some() { fail kit.doc.Stop.Unported { why: "an old payload that names a field twice" } }
+        let node = l.stack[from + field_slot(kind, raw(item.1))]
+        texts.push(if node != ABSENT && l.m.is_text(node) { fold_strip(l.m.text(node)) } else { "" })
+    }
+    let stream = raw(texts[3])
+    let start: u64 = 0
+    for i in 0..stream.len() { if stream[i] == 47 || stream[i] == 92 { start = i + 1 } }
+    let dot = stream.len()
+    for i in start..stream.len() { if stream[i] == 46 { dot = i } }
+    let suffix = texts[3][dot..].clone()
+    let chosen = "auxiliary"
+    let ending = ""
+    let found = false
+    for rule in kit.schema.PAYLOAD_RULES {
+        if !among(rule[2], texts[0]) || !among(rule[3], texts[1]) || !among(rule[4], texts[2]) || !among(rule[5], suffix) { continue }
+        if !found {
+            found = true
+            chosen = rule[0].clone()
+            ending = rule[1].clone()
+            if ending != "" { break }
+        }
+        else if rule[0] == chosen && rule[5] != "" {
+            ending = rule[1].clone()
+            break
+        }
+    }
+    if ending == "" { ending = if extension_error(raw(suffix)) == "" { suffix } else { ".bin" } }
+    if !role { l.stack[from + field_slot(kind, b"role")] = l.m.add_enum(kit.schema.E_PAYLOAD_ROLE, chosen) }
+    if !extension { l.stack[from + field_slot(kind, b"file_extension")] = l.m.add_text(raw(ending)) }
+}

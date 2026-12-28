@@ -331,7 +331,7 @@ pub fn write_once(node: Node, mut data: Vec<u8>) -> Node {
     Node.Written { at: Written { printed: spans[0], printed_len: spans[1], compact: spans[2], compact_len: spans[3] } }
 }
 
-fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+pub fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
     let at = out.len()
     let size = std.enc.base64_encoded_len(data.len(), .Standard)
     out.resize(at + size, 0)
@@ -457,4 +457,13 @@ pub fn print_decoded(doc: Doc, partial: bool) needs { std.sys.Stdio } fails { st
     provide { Printed } { p.doc(doc, 1)? }
     p.out.push_str("\n}\n")
     std.sys.Stdio.write_out(p.out)?
+}
+
+/// The document's interchange JSON as `kit decode` prints it, kept in memory.
+pub fn json_bytes(doc: Doc) -> Vec<u8> fails { Stop } {
+    let p = new_pen(false)
+    p.holds = true
+    provide { Kept } { p.doc(doc, 0) catch { _ => fail Stop.Unported { why: "a document that cannot be written as JSON" } } }
+    let Pen { out, .. } = move p
+    out.into_vec()
 }

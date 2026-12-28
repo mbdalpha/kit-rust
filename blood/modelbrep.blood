@@ -1,0 +1,507 @@
+namespace kit.model
+
+/// The ids of each B-rep group. A value is the node that has the id.
+struct BrepIds {
+    curves: Index
+    pcurves: Index
+    surfaces: Index
+    vertices: Index
+    edges: Index
+    coedges: Index
+    loops: Index
+    wires: Index
+    faces: Index
+    face_uses: Index
+    shells: Index
+    shell_uses: Index
+    regions: Index
+    bodies: Index
+}
+
+/// Errors in the order Python lists them, joined by `; ` when they are printed.
+pub struct Errors { list: Vec<str> }
+
+pub fn Errors.new() -> Errors { Errors { list: [] } }
+
+pub fn Errors.add(mut e: Errors, text: str) { e.list.push(text.clone()) }
+
+/// The number of a node that Python compares with another number. Text and containers end in Python's TypeError.
+fn Model.positive(m: Model, node: u32) -> bool fails { kit.doc.Stop } { m.finite(node)? && m.real(node)? > 0.0 }
+
+/// Whether all named coordinates are finite. Python stops at the first that is not.
+fn Model.finite_fields(m: Model, node: u32, names: [u16]) -> bool fails { kit.doc.Stop } {
+    // Python reads every coordinate before it checks one.
+    let values: Vec<u32> = []
+    for name in names { values.push(m.get(node, name)?) }
+    for value in values { if !m.finite(value)? { return false } }
+    true
+}
+
+fn Model.finite_point(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    m.only(node, kit.schema.T_VECTOR3)?
+    m.finite_fields(node, [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z])?
+}
+
+fn Model.nonzero_point(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    if !m.finite_point(node)? { return false }
+    for name in [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z] { if m.real(m.get(node, name)?)? != 0.0 { return true } }
+    false
+}
+
+fn Model.finite_flat(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    m.only(node, kit.schema.T_VECTOR2)?
+    m.finite_fields(node, [kit.schema.N_X, kit.schema.N_Y])?
+}
+
+fn Model.nonzero_flat(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    if !m.finite_flat(node)? { return false }
+    for name in [kit.schema.N_X, kit.schema.N_Y] { if m.real(m.get(node, name)?)? != 0.0 { return true } }
+    false
+}
+
+/// Python reads properties that only this record type has, so any other value crashes it.
+fn Model.only(m: Model, node: u32, kind: u16) fails { kit.doc.Stop } {
+    if !m.is_record(node, kind) { fail crash("a ${m.short_name(node)} where a ${kit.schema.RECORDS[kind.to_u64()]} belongs") }
+}
+
+fn Model.finite_frame(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    m.only(node, kit.schema.T_TRANSFORM)?
+    for name in [kit.schema.N_ORIGIN, kit.schema.N_X_AXIS, kit.schema.N_Y_AXIS, kit.schema.N_Z_AXIS] {
+        if !m.finite_point(m.get(node, name)?)? { return false }
+    }
+    true
+}
+
+fn Model.good_tolerance(m: Model, node: u32) -> bool fails { kit.doc.Stop } { m.finite(node)? && m.real(node)? >= 0.0 }
+
+/// Python's checks of a spline basis. `weights` is `None` for the unit weights of a surface.
+fn Model.good_spline(m: Model, degree: u32, points: u64, knots: u32, counts: u32, weights: Option<u32>, periodic: u32) -> bool
+    fails { kit.doc.Stop } {
+    let d = m.cell(degree)
+    if d.tag == .Big { fail kit.doc.Stop.Unported { why: "a spline degree past 64 bits" } }
+    if d.tag != .Int || d.at.to_i64() < 1 || points.to_i64() <= d.at.to_i64() { return false }
+    if m.length(knots)? != m.length(counts)? || !m.truth(knots) { return false }
+    let k = m.each(knots, false)?
+    for node in k { if !m.finite(node)? { return false } }
+    for i in 1..k.len() {
+        if m.real(k[i - 1])? >= m.real(k[i])? { return false }
+    }
+    let total: i64 = 0
+    for node in m.each(counts, false)? {
+        let c = m.cell(node)
+        if c.tag == .Big || (c.tag == .Int && c.at.to_i64() > 1099511627776) { fail kit.doc.Stop.Unported { why: "a knot multiplicity past 40 bits" } }
+        if c.tag != .Int || c.at.to_i64() <= 0 { return false }
+        total += c.at.to_i64()
+    }
+    if !m.truth(periodic) && total != points.to_i64() + d.at.to_i64() + 1 { return false }
+    if weights is .Some(w) {
+        if m.truth(w) && m.length(w)? != points { return false }
+        for node in m.each(w, false)? { if !m.positive(node)? { return false } }
+    }
+    true
+}
+
+fn Model.curve_ok(m: Model, node: u32, ids: BrepIds) -> bool fails { kit.doc.Stop } {
+    let c = m.cell(node)
+    if c.tag != .Record { fail crash("a B-rep curve that is no record") }
+    match c.kind {
+        kit.schema.T_LINE_CURVE => m.finite_point(m.get(node, kit.schema.N_ORIGIN)?)? && m.nonzero_point(m.get(node, kit.schema.N_DIRECTION)?)?,
+        kit.schema.T_CIRCLE_CURVE => m.round_frame(node, kit.schema.N_CENTER)? && m.positive(m.get(node, kit.schema.N_RADIUS)?)?,
+        kit.schema.T_ELLIPSE_CURVE => {
+            if !m.round_frame(node, kit.schema.N_CENTER)? { return false }
+            let major = m.get(node, kit.schema.N_MAJOR_RADIUS)?
+            let minor = m.get(node, kit.schema.N_MINOR_RADIUS)?
+            m.finite(major)? && m.finite(minor)? && m.real(major)? >= m.real(minor)? && m.real(minor)? > 0.0
+        }
+        kit.schema.T_NURBS_CURVE => {
+            let points = m.get(node, kit.schema.N_CONTROL_POINTS)?
+            for point in m.each(points, false)? { if !m.finite_point(point)? { return false } }
+            m.spline_fields(node, m.length(points)?)?
+        }
+        kit.schema.T_INTERSECTION_CURVE => {
+            let first = m.get(node, kit.schema.N_FIRST_SURFACE_ID)?
+            let second = m.get(node, kit.schema.N_SECOND_SURFACE_ID)?
+            if !ids.surfaces.has(m, first)? || !ids.surfaces.has(m, second)? || m.same(first, second) { return false }
+            for point in m.each(m.get(node, kit.schema.N_SAMPLES)?, false)? { if !m.finite_point(point)? { return false } }
+            m.good_tolerance(m.get(node, kit.schema.N_TOLERANCE)?)?
+        }
+        kit.schema.T_NATIVE_CURVE => m.native_ok(node)?,
+        _ => false,
+    }
+}
+
+fn Model.native_ok(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    m.truth(m.get(node, kit.schema.N_FORMAT_ID)?) && m.truth(m.get(node, kit.schema.N_ENTITY_TYPE)?)
+}
+
+fn Model.spline_fields(m: Model, node: u32, points: u64) -> bool fails { kit.doc.Stop } {
+    m.good_spline(m.get(node, kit.schema.N_DEGREE)?, points, m.get(node, kit.schema.N_KNOTS)?, m.get(node, kit.schema.N_MULTIPLICITIES)?,
+        .Some(m.get(node, kit.schema.N_WEIGHTS)?), m.get(node, kit.schema.N_PERIODIC)?)?
+}
+
+/// A finite center, a nonzero axis and a nonzero reference direction.
+fn Model.round_frame(m: Model, node: u32, center: u16) -> bool fails { kit.doc.Stop } {
+    m.finite_point(m.get(node, center)?)? && m.nonzero_point(m.get(node, kit.schema.N_AXIS)?)?
+        && m.nonzero_point(m.get(node, kit.schema.N_REFERENCE_DIRECTION)?)?
+}
+
+fn Model.pcurve_ok(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let c = m.cell(node)
+    if c.tag != .Record { fail crash("a B-rep pcurve that is no record") }
+    match c.kind {
+        kit.schema.T_LINE_PCURVE => m.finite_flat(m.get(node, kit.schema.N_ORIGIN)?)? && m.nonzero_flat(m.get(node, kit.schema.N_DIRECTION)?)?,
+        kit.schema.T_CIRCLE_PCURVE => m.finite_flat(m.get(node, kit.schema.N_CENTER)?)? && m.positive(m.get(node, kit.schema.N_RADIUS)?)?,
+        kit.schema.T_NURBS_PCURVE => {
+            let points = m.get(node, kit.schema.N_CONTROL_POINTS)?
+            for point in m.each(points, false)? { if !m.finite_flat(point)? { return false } }
+            m.spline_fields(node, m.length(points)?)?
+        }
+        kit.schema.T_NATIVE_PCURVE => m.native_ok(node)?,
+        _ => false,
+    }
+}
+
+fn Model.surface_ok(m: Model, node: u32, ids: BrepIds) -> bool fails { kit.doc.Stop } {
+    let c = m.cell(node)
+    if c.tag != .Record { fail crash("a B-rep surface that is no record") }
+    match c.kind {
+        kit.schema.T_PLANE_SURFACE => {
+            m.finite_point(m.get(node, kit.schema.N_ORIGIN)?)? && m.nonzero_point(m.get(node, kit.schema.N_NORMAL)?)?
+                && m.nonzero_point(m.get(node, kit.schema.N_REFERENCE_DIRECTION)?)?
+        }
+        kit.schema.T_CYLINDER_SURFACE => m.round_frame(node, kit.schema.N_ORIGIN)? && m.positive(m.get(node, kit.schema.N_RADIUS)?)?,
+        kit.schema.T_CONE_SURFACE => {
+            if !m.round_frame(node, kit.schema.N_ORIGIN)? || !m.good_tolerance(m.get(node, kit.schema.N_RADIUS)?)? { return false }
+            let angle = m.get(node, kit.schema.N_HALF_ANGLE)?
+            if !m.finite(angle)? { return false }
+            let a = m.real(angle)?.abs()
+            a > 0.0 && a < 1.5707963267948966
+        }
+        kit.schema.T_SPHERE_SURFACE => m.round_frame(node, kit.schema.N_CENTER)? && m.positive(m.get(node, kit.schema.N_RADIUS)?)?,
+        kit.schema.T_TORUS_SURFACE => {
+            if !m.round_frame(node, kit.schema.N_CENTER)? { return false }
+            let major = m.get(node, kit.schema.N_MAJOR_RADIUS)?
+            m.finite(major)? && m.real(major)? != 0.0 && m.positive(m.get(node, kit.schema.N_MINOR_RADIUS)?)?
+        }
+        kit.schema.T_NURBS_SURFACE => m.spline_surface(node)?,
+        kit.schema.T_OFFSET_SURFACE => {
+            let base = m.get(node, kit.schema.N_BASE_SURFACE_ID)?
+            ids.surfaces.has(m, base)? && !m.same(base, m.get(node, kit.schema.N_ID)?) && m.finite(m.get(node, kit.schema.N_DISTANCE)?)?
+        }
+        kit.schema.T_NATIVE_SURFACE => m.native_ok(node)?,
+        _ => false,
+    }
+}
+
+fn Model.spline_surface(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let rows_node = m.get(node, kit.schema.N_CONTROL_POINTS)?
+    let weights = m.get(node, kit.schema.N_WEIGHTS)?
+    if !m.truth(rows_node) { return false }
+    let rows = m.each(rows_node, false)?
+    let size = m.length(rows[0])?
+    if m.truth(weights) { let _ = m.length(rows_node)? }
+    if size == 0 { return false }
+    for row in rows { if m.length(row)? != size { return false } }
+    for row in rows { for point in m.each(row, false)? { if !m.finite_point(point)? { return false } } }
+    if !m.good_spline(m.get(node, kit.schema.N_DEGREE_U)?, rows.len(), m.get(node, kit.schema.N_KNOTS_U)?,
+        m.get(node, kit.schema.N_MULTIPLICITIES_U)?, .None, m.get(node, kit.schema.N_PERIODIC_U)?)? { return false }
+    if !m.good_spline(m.get(node, kit.schema.N_DEGREE_V)?, size, m.get(node, kit.schema.N_KNOTS_V)?,
+        m.get(node, kit.schema.N_MULTIPLICITIES_V)?, .None, m.get(node, kit.schema.N_PERIODIC_V)?)? { return false }
+    if !m.truth(weights) { return true }
+    if m.length(weights)? != rows.len() { return false }
+    let lines = m.each(weights, false)?
+    for line in lines { if m.length(line)? != size { return false } }
+    for line in lines { for weight in m.each(line, false)? { if !m.positive(weight)? { return false } } }
+    true
+}
+
+fn Model.brep_group(m: Model, node: u32, name: u16, title: str, mut errors: Errors) -> Index fails { kit.doc.Stop } {
+    let index = Index.new()
+    let items = m.items(node, name)?
+    let empty = false
+    for item in items {
+        let id = m.get(item, kit.schema.N_ID)?
+        if !m.truth(id) { empty = true }
+        let _ = index.add(m, id, item)?
+    }
+    if empty { errors.add("B-rep ${title} contains an empty id") }
+    if index.count != items.len() { errors.add("B-rep ${title} contains duplicate ids") }
+    move index
+}
+
+/// Checks a B-rep model as `GetBrepErrors` does. `design` holds the ids of the design bodies.
+pub fn Model.brep_errors(m: Model, node: u32, design: Index, mut errors: Errors) fails { kit.doc.Stop } {
+    let version = m.get(node, kit.schema.N_SCHEMA_VERSION)?
+    if !m.is_text(version) { fail crash("a schema version that is no text") }
+    let text = m.text(version)
+    if !has_ink(text) || is_padded(text) { errors.add("B-rep schema version must be a non-empty string") }
+    let ids = BrepIds {
+        curves: m.brep_group(node, kit.schema.N_CURVES, "Curves", mut errors)?,
+        pcurves: m.brep_group(node, kit.schema.N_PCURVES, "Pcurves", mut errors)?,
+        surfaces: m.brep_group(node, kit.schema.N_SURFACES, "Surfaces", mut errors)?,
+        vertices: m.brep_group(node, kit.schema.N_VERTICES, "Vertices", mut errors)?,
+        edges: m.brep_group(node, kit.schema.N_EDGES, "Edges", mut errors)?,
+        coedges: m.brep_group(node, kit.schema.N_COEDGES, "Coedges", mut errors)?,
+        loops: m.brep_group(node, kit.schema.N_LOOPS, "Loops", mut errors)?,
+        wires: m.brep_group(node, kit.schema.N_WIRES, "Wires", mut errors)?,
+        faces: m.brep_group(node, kit.schema.N_FACES, "Faces", mut errors)?,
+        face_uses: m.brep_group(node, kit.schema.N_FACE_USES, "FaceUses", mut errors)?,
+        shells: m.brep_group(node, kit.schema.N_SHELLS, "Shells", mut errors)?,
+        shell_uses: m.brep_group(node, kit.schema.N_SHELL_USES, "ShellUses", mut errors)?,
+        regions: m.brep_group(node, kit.schema.N_REGIONS, "Regions", mut errors)?,
+        bodies: m.brep_group(node, kit.schema.N_BODIES, "Bodies", mut errors)?,
+    }
+    for item in m.items(node, kit.schema.N_CURVES)? {
+        if !m.curve_ok(item, ids)? { errors.add("B-rep curve ${m.id_text(item)?} is invalid") }
+    }
+    for item in m.items(node, kit.schema.N_PCURVES)? {
+        if !m.pcurve_ok(item)? { errors.add("B-rep pcurve ${m.id_text(item)?} is invalid") }
+    }
+    for item in m.items(node, kit.schema.N_SURFACES)? {
+        if !m.surface_ok(item, ids)? { errors.add("B-rep surface ${m.id_text(item)?} is invalid") }
+    }
+    m.edge_errors(node, ids, mut errors)?
+    m.loop_errors(node, ids, mut errors)?
+    m.face_errors(node, ids, mut errors)?
+    m.shell_errors(node, ids, mut errors)?
+    m.body_errors(node, ids, design, mut errors)?
+}
+
+/// Whether text starts or ends with a character that Python's `strip` removes.
+fn is_padded(d: [u8]) -> bool {
+    if d.len() == 0 { return false }
+    let at: u64 = 0
+    if is_space(next_char(d, mut at)) { return true }
+    let last = d.len() - 1
+    while d[last] >= 128 && d[last] < 192 { last -= 1 }
+    is_space(next_char(d, mut last))
+}
+
+/// A record's id as an f-string shows it.
+pub fn Model.id_text(m: Model, node: u32) -> str fails { kit.doc.Stop } { m.shown(m.get(node, kit.schema.N_ID)?)? }
+
+/// Adds one error for each id in a list that `known` lacks.
+fn Model.missing(m: Model, node: u32, name: u16, known: Index, text: str, mut errors: Errors) fails { kit.doc.Stop } {
+    for id in m.each(m.get(node, name)?, false)? { if !known.has(m, id)? { errors.add(text) } }
+}
+
+fn Model.edge_errors(m: Model, node: u32, ids: BrepIds, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(node, kit.schema.N_VERTICES)? {
+        m.only(item, kit.schema.T_BREP_VERTEX)?
+        if !m.finite_point(m.get(item, kit.schema.N_POINT)?)? || !m.good_tolerance(m.get(item, kit.schema.N_TOLERANCE)?)? {
+            errors.add("B-rep vertex ${m.id_text(item)?} is invalid")
+        }
+    }
+    for item in m.items(node, kit.schema.N_EDGES)? {
+        m.only(item, kit.schema.T_BREP_EDGE)?
+        if !ids.vertices.has(m, m.get(item, kit.schema.N_START_VERTEX_ID)?)? {
+            errors.add("B-rep edge ${m.id_text(item)?} references a missing start vertex")
+        }
+        if !ids.vertices.has(m, m.get(item, kit.schema.N_END_VERTEX_ID)?)? {
+            errors.add("B-rep edge ${m.id_text(item)?} references a missing end vertex")
+        }
+        if !ids.curves.has(m, m.get(item, kit.schema.N_CURVE_ID)?)? { errors.add("B-rep edge ${m.id_text(item)?} references a missing curve") }
+        let ranged = m.finite(m.get(item, kit.schema.N_START_PARAMETER)?)? && m.finite(m.get(item, kit.schema.N_END_PARAMETER)?)?
+        if !ranged || !m.good_tolerance(m.get(item, kit.schema.N_TOLERANCE)?)? {
+            errors.add("B-rep edge ${m.id_text(item)?} has an invalid range or tolerance")
+        }
+    }
+    for item in m.items(node, kit.schema.N_COEDGES)? {
+        m.only(item, kit.schema.T_BREP_COEDGE)?
+        if !ids.edges.has(m, m.get(item, kit.schema.N_EDGE_ID)?)? { errors.add("B-rep coedge ${m.id_text(item)?} references a missing edge") }
+        let pcurve = m.get(item, kit.schema.N_PCURVE_ID)?
+        if m.truth(pcurve) && !ids.pcurves.has(m, pcurve)? { errors.add("B-rep coedge ${m.id_text(item)?} references a missing pcurve") }
+    }
+}
+
+fn Model.linked(m: Model, uses: [u32], ids: BrepIds, closed: bool) -> bool fails { kit.doc.Stop } {
+    if uses.len() == 0 { return false }
+    let first = NULL
+    let last = NULL
+    let joined = true
+    for i in 0..uses.len() {
+        let coedge: Option<u32> = ids.coedges.find(m, uses[i])?
+        if coedge.is_none() { return false }
+        let c = coedge ?? 0
+        let edge: Option<u32> = ids.edges.find(m, m.get(c, kit.schema.N_EDGE_ID)?)?
+        if edge.is_none() { return false }
+        let e = edge ?? 0
+        let back = m.truth(m.get(c, kit.schema.N_REVERSED)?)
+        let start = m.get(e, if back { kit.schema.N_END_VERTEX_ID } else { kit.schema.N_START_VERTEX_ID })?
+        let end = m.get(e, if back { kit.schema.N_START_VERTEX_ID } else { kit.schema.N_END_VERTEX_ID })?
+        if i == 0 { first = start } else if !m.same(last, start) { joined = false }
+        last = end
+    }
+    joined && (!closed || m.same(last, first))
+}
+
+fn Model.loop_errors(m: Model, node: u32, ids: BrepIds, mut errors: Errors) fails { kit.doc.Stop } {
+    for wire in [false, true] {
+        let kind = if wire { "wire" } else { "loop" }
+        for item in m.items(node, if wire { kit.schema.N_WIRES } else { kit.schema.N_LOOPS })? {
+            m.only(item, if wire { kit.schema.T_BREP_WIRE } else { kit.schema.T_BREP_LOOP })?
+            let list = m.get(item, kit.schema.N_COEDGE_IDS)?
+            if !m.truth(list) { errors.add("B-rep ${kind} ${m.id_text(item)?} is empty") }
+            let uses = m.each(list, false)?
+            for id in uses {
+                if !ids.coedges.has(m, id)? {
+                    errors.add("B-rep ${kind} ${m.id_text(item)?} references a missing coedge")
+                    break
+                }
+            }
+            let closed = !wire || m.truth(m.get(item, kit.schema.N_CLOSED)?)
+            if !m.linked(uses, ids, closed)? {
+                errors.add("B-rep ${kind} ${m.id_text(item)?} ${if wire { "has inconsistent connectivity" } else { "is disconnected or open" }}")
+            }
+        }
+    }
+}
+
+fn Model.face_errors(m: Model, node: u32, ids: BrepIds, mut errors: Errors) fails { kit.doc.Stop } {
+    let faces = m.items(node, kit.schema.N_FACES)?
+    let bare = false
+    for item in faces {
+        m.only(item, kit.schema.T_BREP_FACE)?
+        if !m.truth(m.get(item, kit.schema.N_LOOP_IDS)?) { bare = true }
+    }
+    let whole = if bare { m.whole_faces(node, ids)? } else { Index.new() }
+    for item in faces {
+        if !ids.surfaces.has(m, m.get(item, kit.schema.N_SURFACE_ID)?)? {
+            errors.add("B-rep face ${m.id_text(item)?} references a missing surface")
+        }
+        let loops = m.get(item, kit.schema.N_LOOP_IDS)?
+        if !m.truth(loops) && !whole.has(m, m.get(item, kit.schema.N_ID)?)? { errors.add("B-rep face ${m.id_text(item)?} has no loops") }
+        for id in m.each(loops, false)? { if !ids.loops.has(m, id)? { errors.add("B-rep face ${m.id_text(item)?} references a missing loop") } }
+        if !m.good_tolerance(m.get(item, kit.schema.N_TOLERANCE)?)? { errors.add("B-rep face ${m.id_text(item)?} has an invalid tolerance") }
+    }
+    for item in m.items(node, kit.schema.N_FACE_USES)? {
+        m.only(item, kit.schema.T_BREP_FACE_USE)?
+        if !ids.faces.has(m, m.get(item, kit.schema.N_FACE_ID)?)? { errors.add("B-rep face use ${m.id_text(item)?} references a missing face") }
+    }
+}
+
+fn Model.shell_errors(m: Model, node: u32, ids: BrepIds, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(node, kit.schema.N_SHELLS)? {
+        m.only(item, kit.schema.T_BREP_SHELL)?
+        let uses = m.get(item, kit.schema.N_FACE_USE_IDS)?
+        if !m.truth(uses) { errors.add("B-rep shell ${m.id_text(item)?} is empty") }
+        for id in m.each(uses, false)? { if !ids.face_uses.has(m, id)? { errors.add("B-rep shell ${m.id_text(item)?} references a missing face use") } }
+    }
+    for item in m.items(node, kit.schema.N_SHELL_USES)? {
+        m.only(item, kit.schema.T_BREP_SHELL_USE)?
+        if !ids.shells.has(m, m.get(item, kit.schema.N_SHELL_ID)?)? { errors.add("B-rep shell use ${m.id_text(item)?} references a missing shell") }
+    }
+}
+
+fn Model.body_errors(m: Model, node: u32, ids: BrepIds, design: Index, mut errors: Errors) fails { kit.doc.Stop } {
+    for item in m.items(node, kit.schema.N_REGIONS)? {
+        m.only(item, kit.schema.T_BREP_REGION)?
+        let uses = m.get(item, kit.schema.N_SHELL_USE_IDS)?
+        if !m.truth(uses) { errors.add("B-rep region ${m.id_text(item)?} is empty") }
+        for id in m.each(uses, false)? { if !ids.shell_uses.has(m, id)? { errors.add("B-rep region ${m.id_text(item)?} references a missing shell use") } }
+    }
+    let bodies = m.items(node, kit.schema.N_BODIES)?
+    for item in bodies {
+        m.only(item, kit.schema.T_BREP_BODY)?
+        let regions = m.get(item, kit.schema.N_REGION_IDS)?
+        let wires = m.get(item, kit.schema.N_WIRE_IDS)?
+        let vertices = m.get(item, kit.schema.N_VERTEX_IDS)?
+        if !m.truth(regions) && !m.truth(wires) && !m.truth(vertices) { errors.add("B-rep body ${m.id_text(item)?} is empty") }
+        for id in m.each(regions, false)? { if !ids.regions.has(m, id)? { errors.add("B-rep body ${m.id_text(item)?} references a missing region") } }
+        for id in m.each(wires, false)? { if !ids.wires.has(m, id)? { errors.add("B-rep body ${m.id_text(item)?} references a missing wire") } }
+        for id in m.each(vertices, false)? { if !ids.vertices.has(m, id)? { errors.add("B-rep body ${m.id_text(item)?} references a missing vertex") } }
+        if !m.finite_frame(m.get(item, kit.schema.N_TRANSFORM)?)? { errors.add("B-rep body ${m.id_text(item)?} has an invalid transform") }
+        let body = m.get(item, kit.schema.N_DESIGN_BODY_ID)?
+        if m.truth(body) && !design.has(m, body)? { errors.add("B-rep body ${m.id_text(item)?} references a missing design body") }
+    }
+    if bodies.len() == 0 { errors.add("B-rep model has no bodies") }
+}
+
+/// How often each id appears.
+struct Tally { index: Index }
+
+fn Tally.count(mut t: Tally, m: Model, id: u32) fails { kit.doc.Stop } {
+    let known: Option<u32> = t.index.find(m, id)?
+    let _ = t.index.add(m, id, (known ?? 0) + 1)?
+}
+
+fn Tally.is_one(t: Tally, m: Model, id: u32) -> bool fails { kit.doc.Stop } {
+    let known: Option<u32> = t.index.find(m, id)?
+    (known ?? 0) == 1
+}
+
+/// Counts the ids in one field of every item. `list` says whether the field holds many ids.
+fn Model.tally(m: Model, node: u32, group: u16, field: u16, list: bool) -> Tally fails { kit.doc.Stop } {
+    let t = Tally { index: Index.new() }
+    for item in m.items(node, group)? {
+        let value = m.get(item, field)?
+        if list { for id in m.each(value, false)? { t.count(m, id)? } } else { t.count(m, value)? }
+    }
+    move t
+}
+
+fn Model.unit_axis(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let v = [m.real(m.get(node, kit.schema.N_X)?)?, m.real(m.get(node, kit.schema.N_Y)?)?, m.real(m.get(node, kit.schema.N_Z)?)?]
+    is_unit(v)
+}
+
+fn Model.exact_frame(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let axis = m.get(node, kit.schema.N_AXIS)?
+    let side = m.get(node, kit.schema.N_REFERENCE_DIRECTION)?
+    if !m.finite_point(m.get(node, kit.schema.N_CENTER)?)? || !m.unit_axis(axis)? || !m.unit_axis(side)? { return false }
+    let sum = 0.0
+    for name in [kit.schema.N_X, kit.schema.N_Y, kit.schema.N_Z] { sum += m.real(m.get(axis, name)?)? * m.real(m.get(side, name)?)? }
+    sum.abs() <= 1e-9
+}
+
+fn Model.closes_alone(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    if m.is_record(node, kit.schema.T_TORUS_SURFACE) {
+        let major = m.get(node, kit.schema.N_MAJOR_RADIUS)?
+        let minor = m.get(node, kit.schema.N_MINOR_RADIUS)?
+        return m.finite(major)? && m.finite(minor)? && m.real(major)? > m.real(minor)? && m.real(minor)? > 0.0 && m.exact_frame(node)?
+    }
+    m.is_record(node, kit.schema.T_SPHERE_SURFACE) && m.positive(m.get(node, kit.schema.N_RADIUS)?)? && m.exact_frame(node)?
+}
+
+/// The faces without loops that cover a whole sphere or ring torus.
+fn Model.whole_faces(m: Model, node: u32, ids: BrepIds) -> Index fails { kit.doc.Stop } {
+    let faces = Index.new()
+    let surfaces = Index.new()
+    for item in m.items(node, kit.schema.N_SURFACES)? {
+        if m.closes_alone(item)? { let _ = surfaces.add(m, m.get(item, kit.schema.N_ID)?, item)? }
+    }
+    if surfaces.count == 0 { return move faces }
+    let region_owners = m.tally(node, kit.schema.N_BODIES, kit.schema.N_REGION_IDS, true)?
+    let use_owners = m.tally(node, kit.schema.N_REGIONS, kit.schema.N_SHELL_USE_IDS, true)?
+    let shell_owners = m.tally(node, kit.schema.N_SHELL_USES, kit.schema.N_SHELL_ID, false)?
+    let solid = Index.new()
+    for item in m.items(node, kit.schema.N_REGIONS)? {
+        if !m.truth(m.get(item, kit.schema.N_SOLID)?) || !region_owners.is_one(m, m.get(item, kit.schema.N_ID)?)? { continue }
+        for id in m.each(m.get(item, kit.schema.N_SHELL_USE_IDS)?, false)? {
+            let owner: Option<u32> = ids.shell_uses.find(m, id)?
+            if owner is .Some(shell_use) {
+                let shell = m.get(shell_use, kit.schema.N_SHELL_ID)?
+                if use_owners.is_one(m, id)? && shell_owners.is_one(m, shell)? { let _ = solid.add(m, shell, item)? }
+            }
+        }
+    }
+    let face_use_owners = m.tally(node, kit.schema.N_SHELLS, kit.schema.N_FACE_USE_IDS, true)?
+    let closed_uses = Index.new()
+    for item in m.items(node, kit.schema.N_SHELLS)? {
+        if !solid.has(m, m.get(item, kit.schema.N_ID)?)? || !m.truth(m.get(item, kit.schema.N_CLOSED)?) { continue }
+        let uses = m.each(m.get(item, kit.schema.N_FACE_USE_IDS)?, false)?
+        if uses.len() == 1 && face_use_owners.is_one(m, uses[0])? { let _ = closed_uses.add(m, uses[0], item)? }
+    }
+    let face_owners = m.tally(node, kit.schema.N_FACE_USES, kit.schema.N_FACE_ID, false)?
+    let closed = Index.new()
+    for item in m.items(node, kit.schema.N_FACE_USES)? {
+        let face = m.get(item, kit.schema.N_FACE_ID)?
+        if closed_uses.has(m, m.get(item, kit.schema.N_ID)?)? && face_owners.is_one(m, face)? { let _ = closed.add(m, face, item)? }
+    }
+    for item in m.items(node, kit.schema.N_FACES)? {
+        let id = m.get(item, kit.schema.N_ID)?
+        if m.truth(m.get(item, kit.schema.N_LOOP_IDS)?) || !surfaces.has(m, m.get(item, kit.schema.N_SURFACE_ID)?)? || !closed.has(m, id)? { continue }
+        let _ = faces.add(m, id, item)?
+    }
+    move faces
+}

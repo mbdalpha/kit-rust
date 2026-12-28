@@ -2,17 +2,14 @@ namespace kit
 
 const EXIT_NOT_PORTED: u8 = 70
 
+/// What a command prints and how it exits. `report` goes to `target`, or to standard output without one.
 struct Reply {
     out: std.bytes.Bytes
     err: std.bytes.Bytes
     code: u8
-    decoded: Option<Decoded> = .None
-}
-
-struct Decoded { doc: kit.doc.Doc, partial: bool }
-
-fn usage() -> str {
-    "usage: kit [-h] [--version]\n           {formats,convert,decode,compare,prepare-fusion,publish-fusion,research,run} ...\n"
+    report: Option<kit.decode.Report> = .None
+    target: Option<str> = .None
+    overwrite: bool = false
 }
 
 fn printed(text: str) -> Reply {
@@ -37,11 +34,6 @@ fn failure(kind: str, message: str) -> Reply {
     Reply { out: std.bytes.Bytes.new(), err, code: 1 }
 }
 
-fn unrecognized(extras: Vec<str>) -> Reply {
-    let joined = std.text.join(extras, " ")
-    refused("${usage()}kit: error: unrecognized arguments: ${joined}\n", 2)
-}
-
 fn is_acceptable(text: str) -> bool {
     let count: u64 = 0
     for c in text.chars() {
@@ -51,45 +43,85 @@ fn is_acceptable(text: str) -> bool {
     count <= 4096
 }
 
-fn is_command(text: str) -> bool {
-    match text {
-        "formats" | "convert" | "decode" | "compare" | "prepare-fusion" | "publish-fusion" | "research" | "run" => true,
-        _ => false,
+fn quit(move q: kit.options.Quit) -> Reply {
+    match move q {
+        .Shown { text } => printed(text),
+        .Wrong { text } => refused(text, 2),
     }
 }
 
-fn is_negative_number(text: str) -> bool {
-    if text.len() < 2 || text.byte(0) != 45 { return false }
-    let at: u64 = if text.byte(1) == 46 { 2 } else { 1 }
-    at < text.len() && text.byte(at) >= 48 && text.byte(at) <= 57
-}
-
-fn is_option(text: str) -> bool {
-    text.len() > 1 && text.byte(0) == 45 && !is_negative_number(text) && (!text.contains(" ") || text.starts_with("--json="))
-}
-
-fn run_formats(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply {
-    let name: Option<str> = .None
-    let json = false
-    let literal = false
-    for i in from..args.len() {
-        let arg: view str = args[i]
-        if !literal && arg == "--" { literal = true }
-        else if !literal && is_option(arg) {
-            if arg == "-h" || arg == "--help" { return printed(kit.help.formats()) }
-            if arg == "--json" { json = true }
-            else if arg.starts_with("--json=") {
-                let given = kit.pytext.repr_printable(arg[7..arg.len()])
-                return refused("usage: kit formats [-h] [--json] [FORMAT]\nkit formats: error: argument --json: ignored explicit argument ${given}\n", 2)
-            }
-            else { extras.push(arg.to_owned()) }
-        }
-        else if name.is_none() { name = .Some(arg.to_owned()) }
-        else { extras.push(arg.to_owned()) }
+fn stopped(move stop: kit.doc.Stop, doing: str) -> Reply {
+    match move stop {
+        .Refused { message } => failure("CfvTwoFormat", message),
+        .Failed { kind, message } => failure(kind, message),
+        .Unported { why } => refused("kit: ${doing} ${why} is not ported to Blood yet\n", EXIT_NOT_PORTED),
     }
-    if !extras.is_empty() { return unrecognized(extras) }
+}
+
+fn root_parser() -> kit.options.Parser {
+    let version = kit.options.flag(["--version"])
+    version.take = .Version
+    kit.options.Parser {
+        prog: "kit", usage: kit.help.root_usage(), help: kit.help.root(), abbreviate: false,
+        rules: [
+            kit.options.help_rule(), version,
+            kit.options.positional("Command", .Command, ["formats", "convert", "decode", "compare", "prepare-fusion", "publish-fusion", "research", "run"]),
+        ],
+    }
+}
+
+/// The parser of one command. The order of the rules is the order of the values that the command reads.
+fn command_parser(name: str) -> kit.options.Parser {
+    let path = kit.options.Take.One
+    let (usage, help) = match name {
+        "formats" => (kit.help.formats_usage(), kit.help.formats()),
+        "convert" => (kit.help.convert_usage(), kit.help.convert()),
+        "decode" => (kit.help.decode_usage(), kit.help.decode()),
+        "prepare-fusion" => (kit.help.prepare_fusion_usage(), kit.help.prepare_fusion()),
+        "publish-fusion" => (kit.help.publish_fusion_usage(), kit.help.publish_fusion()),
+        "research" => (kit.help.research_usage(), kit.help.research()),
+        "run" => (kit.help.run_usage(), kit.help.run()),
+        _ => (kit.help.compare_stub_usage(), kit.help.compare_stub()),
+    }
+    let rules: Vec<kit.options.Rule> = match name {
+        "formats" => [kit.options.positional("FORMAT", .Maybe, []), kit.options.flag(["--json"])],
+        "decode" => [
+            kit.options.positional("SOURCE", path, []), kit.options.option(["-o", "--output"], []), kit.options.option(["--from"], []),
+            kit.options.option(["--configuration"], []), kit.options.option(["--layer"], ["neutral", "container", "native"]),
+            kit.options.flag(["--partial"]), kit.options.option(["--stream"], []), kit.options.flag(["--overwrite"]),
+        ],
+        "convert" => [
+            kit.options.positional("SOURCE", path, []), kit.options.positional("DESTINATION", path, []), kit.options.option(["--from"], []),
+            kit.options.option(["--to"], []), kit.options.option(["--configuration"], []), kit.options.flag(["--overwrite"]),
+            kit.options.option(["--native-measurement"], []), kit.options.flag(["--json"]),
+        ],
+        "prepare-fusion" => [
+            kit.options.positional("SOURCE.json", path, []), kit.options.positional("DESTINATION.f3d", path, []),
+            kit.options.option(["--finish-mode"], ["shared", "direct-modern-v1"]),
+        ],
+        "publish-fusion" => [
+            kit.options.positional("SOURCE.json", path, []), kit.options.positional("CANDIDATE.f3d", path, []),
+            kit.options.positional("RECEIPT.json", path, []), kit.options.positional("DESTINATION.f3d", path, []), kit.options.needed(["--evidence"]),
+        ],
+        "research" => [
+            kit.options.needed(["--root"]), kit.options.flag(["--offline"]),
+            kit.options.positional("ResearchTool", path, ["solidworks", "fusion", "codec-patch", "compare", "corpus", "encoder-round-trip", "controller", "supervisor", "api"]),
+            kit.options.positional("ARG", .Rest, []),
+        ],
+        "run" => [
+            kit.options.needed(["--root"]), kit.options.flag(["--offline"]),
+            kit.options.positional("ResearchTool", path, ["fusion", "solidworks", "auto"]), kit.options.positional("ARG", .Rest, []),
+        ],
+        _ => [],
+    }
+    if name == "run" { let _ = rules.remove(1) catch { _ => return kit.options.Parser { prog: "kit", usage, help, rules, abbreviate: false } } }
+    rules.push(kit.options.help_rule())
+    kit.options.Parser { prog: "kit ${name}", usage, help, rules, abbreviate: false }
+}
+
+fn run_formats(v: kit.options.Parsed) -> Reply {
     let chosen: Vec<kit.formats.Format> = []
-    if name is .Some(wanted) {
+    if v.values[0] is .Some(wanted) {
         let key = kit.pytext.fold_ascii_key(wanted)
         for f in move kit.formats.registry() { if f.matches(key) { chosen.push(move f) } }
         if chosen.is_empty() {
@@ -98,94 +130,55 @@ fn run_formats(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply {
         }
     } else { chosen = kit.formats.registry() }
     let out = std.bytes.Bytes.with_capacity(2048)
-    if json { kit.formats.push_report(mut out, chosen) } else { kit.formats.push_table(mut out, chosen) }
+    if v.values[1].is_some() { kit.formats.push_report(mut out, chosen) } else { kit.formats.push_table(mut out, chosen) }
     Reply { out, err: std.bytes.Bytes.new(), code: 0 }
 }
 
-fn not_ported(what: str) -> Reply { refused("kit: ${what} is not ported to Blood yet\n", EXIT_NOT_PORTED) }
-
-fn stopped(move stop: kit.doc.Stop) -> Reply {
-    match move stop {
-        .Refused { message } => failure("CfvTwoFormat", message),
-        .Failed { kind, message } => failure(kind, message),
-        .Unported { why } => not_ported("decoding ${why}"),
-    }
+fn expanded(value: Option<str>) -> Option<str> needs { std.sys.Env } fails { kit.doc.Stop } {
+    if value is .Some(path) { return .Some(kit.paths.expand(path)?) }
+    .None
 }
 
-fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    if given.starts_with("~") { return not_ported("decoding a path that starts with ~") }
-    let missing = "Source must be an existing regular file"
-    let trimmed = given.clone()
-    while trimmed.len() > 1 && (trimmed.ends_with("/") || trimmed.ends_with("/.")) { trimmed = trimmed[0..trimmed.len() - 1].clone() }
-    if trimmed == "" { return value_error(missing) }
-    let path = std.sys.Fs.resolve(trimmed) catch { _ => return value_error(missing) }
-    let info = std.sys.Fs.stat(path) catch { _ => return value_error(missing) }
-    if info.kind != .File { return value_error(missing) }
-    if info.len > 268435456 {
-        return value_error("CLI source size exceeds the 256 MiB limit; use the SDK for larger inputs")
-    }
-    let data = std.sys.Fs.read(path) catch { _ => return not_ported("decoding an unreadable file") }
-    let options = kit.doc.ReadOptions { partial }
+fn run_decode(v: kit.options.Parsed) -> Reply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } {
     try {
-        let reader: Option<kit.readers.Reader> = .None
-        if format is .Some(name) {
-            reader = kit.readers.named(name)
-            if reader.is_none() { return not_ported("decoding with --from ${name}") }
-        } else { reader = kit.readers.pick(trimmed, data)? }
-        if reader is .Some(chosen) {
-            let doc = kit.readers.read(chosen, path, move data, options, format.is_some())?
-            return Reply { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 0, decoded: .Some(Decoded { doc: move doc, partial }) }
+        let source: Option<str> = expanded(v.values[0])?
+        let target: Option<str> = expanded(v.values[1])?
+        let r = kit.decode.Request {
+            source: source ?? "", target: target.clone(), format: v.values[2].clone(), configuration: v.values[3].clone(),
+            layer: v.values[4].clone() ?? "neutral", partial: v.values[5].is_some(), stream: v.values[6].clone(), overwrite: v.values[7].is_some(),
         }
-        return stopped(kit.readers.no_reader())
-    } catch { stop => return stopped(move stop) }
+        let report = kit.decode.run(r)?
+        Reply { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 0, report: .Some(move report), target, overwrite: r.overwrite }
+    } catch { stop => stopped(move stop, "decoding") }
 }
 
-fn decode_error(message: str) -> Reply {
-    refused("${kit.help.decode_usage()}kit decode: error: ${message}\n", 2)
+fn run_convert(v: kit.options.Parsed) -> Reply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } {
+    try {
+        let source: Option<str> = expanded(v.values[0])?
+        let target: Option<str> = expanded(v.values[1])?
+        kit.convert.run(kit.convert.Request {
+            source: source ?? "", target: target ?? "", from: v.values[2].clone(), to: v.values[3].clone(),
+            configuration: v.values[4].clone(), overwrite: v.values[5].is_some(), receipt: v.values[6].clone(),
+        })?
+    } catch { stop => return stopped(move stop, "converting") }
+    refused("", 0)
 }
 
-fn is_unported_option(arg: str) -> bool {
-    for name in ["--output", "--configuration", "--layer", "--stream", "--overwrite"] {
-        if arg == name || arg.starts_with("${name}=") { return true }
-    }
-    arg.starts_with("-o") || (arg.starts_with("-h") && arg.len() > 2)
+/// Commands that write files check their paths first, whatever comes after.
+fn run_unported(name: str, source: Option<str>, target: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } {
+    try {
+        let from: Option<str> = expanded(source)?
+        kit.decode.check_paths(from ?? "", expanded(target)?)?
+    } catch { stop => return stopped(move stop, "decoding") }
+    refused("kit: ${name} is not ported to Blood yet\n", EXIT_NOT_PORTED)
 }
 
-fn run_decode(args: Vec<str>, from: u64, move extras: Vec<str>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    let source: Option<str> = .None
-    let format: Option<str> = .None
-    let partial = false
-    let literal = false
-    let i = from
-    while i < args.len() {
-        let arg = args[i].clone()
-        i += 1
-        let dashed = !literal && arg.len() > 1 && arg.byte(0) == 45 && !is_negative_number(arg)
-        if !literal && arg == "--" { literal = true }
-        else if dashed && is_unported_option(arg) { return not_ported("decode with ${arg}") }
-        else if dashed && arg.starts_with("--from=") { format = .Some(arg[7..arg.len()].clone()) }
-        else if dashed && arg.starts_with("--partial=") {
-            let given = kit.pytext.repr_printable(arg[10..arg.len()])
-            return decode_error("argument --partial: ignored explicit argument ${given}")
-        }
-        else if dashed && !arg.contains(" ") {
-            if arg == "-h" || arg == "--help" { return printed(kit.help.decode()) }
-            if arg == "--partial" { partial = true }
-            else if arg == "--from" {
-                if i >= args.len() || args[i] == "--" || is_option(args[i]) { return decode_error("argument --from: expected one argument") }
-                format = .Some(args[i].clone())
-                i += 1
-            }
-            else { extras.push(move arg) }
-        }
-        else if source.is_none() { source = .Some(move arg) }
-        else { extras.push(move arg) }
-    }
-    if source is .Some(path) {
-        if !extras.is_empty() { return unrecognized(extras) }
-        return decode_file(path, if format is .Some(name) { if name == "" { .None } else { .Some(name.clone()) } } else { .None }, partial)
-    }
-    decode_error("the following arguments are required: SOURCE")
+fn run_research(name: str, v: kit.options.Parsed) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.FsSys, kit.child.Signals, std.sys.ProcSys, kit.paths.Files, std.os.Libc } {
+    let is_run = name == "run"
+    let tool = if is_run { v.values[1].clone() } else { v.values[2].clone() }
+    let r = kit.research.Request { is_run, root: v.values[0].clone() ?? "", tool: tool ?? "", offline: !is_run && v.values[1].is_some(), args: v.rest.clone() }
+    let code = kit.research.run(r) catch { stop => return stopped(move stop, "research with") }
+    refused("", code)
 }
 
 fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
@@ -196,46 +189,66 @@ fn read_args() -> Option<Vec<str>> needs { std.sys.Env } {
     .Some(args)
 }
 
-fn unacceptable() -> Reply {
-    value_error("Arguments must contain at most 4096 characters and no control characters")
+fn unacceptable() -> Reply { value_error("Arguments must contain at most 4096 characters and no control characters") }
+
+fn reply(args: Vec<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc, kit.child.Signals, std.sys.ProcSys } {
+    for arg in args { if !is_acceptable(arg) { return unacceptable() } }
+    let root = root_parser()
+    let top = root.parse(args) catch { q => return quit(move q) }
+    let name = top.values[2].clone() ?? ""
+    let v = command_parser(name).parse(top.rest) catch { q => return quit(move q) }
+    let extras = top.extras.clone()
+    for item in v.extras { extras.push(item.clone()) }
+    if !extras.is_empty() { return quit(root.unrecognized(extras)) }
+    match name {
+        "formats" => run_formats(v),
+        "decode" => run_decode(v),
+        "compare" => value_error("Compare decoded folders with kit compare LEFT RIGHT"),
+        "convert" => run_convert(v),
+        "prepare-fusion" => run_unported(name, v.values[0], v.values[1]),
+        "publish-fusion" => run_unported(name, v.values[0], v.values[3]),
+        _ => run_research(name, v),
+    }
 }
 
-fn reply(args: Vec<str>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
-    for arg in args {
-        if !is_acceptable(arg) { return unacceptable() }
+/// Fills in arguments that `compare` and `run` leave out before anything else looks at them.
+fn prepared(args: Vec<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc, kit.child.Signals, std.sys.ProcSys } {
+    if args.len() > 0 && args[0] == "compare" {
+        let all = kit.research.compare_args(args) catch { halt => return match move halt {
+            .Quit { quit: q } => quit(move q),
+            .Stop { stop } => stopped(move stop, "comparing"),
+        } }
+        return reply(all)
     }
-    let extras: Vec<str> = []
-    let literal = false
-    for i in 0..args.len() {
-        let arg: view str = args[i]
-        if !literal && arg == "--" {
-            literal = true
-            continue
+    let all = kit.presets.apply(args) catch { stop => return stopped(move stop, "running with") }
+    reply(all)
+}
+
+/// Prints a report, or puts it in place of its destination.
+fn deliver(report: kit.decode.Report, target: Option<str>, overwrite: bool) -> Option<Reply> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, kit.paths.Files, std.sys.FsSys, std.os.Libc } {
+    if target is .Some(path) {
+        let draft = kit.paths.start(path, overwrite) catch { stop => return .Some(stopped(move stop, "saving to")) }
+        let done: Option<()> = try report.print()
+        if done.is_none() {
+            draft.drop()
+            return .Some(refused("kit: saving a report that cannot be written is not ported to Blood yet\n", EXIT_NOT_PORTED))
         }
-        if !literal && (arg == "-h" || arg == "--help") { return printed(kit.help.root()) }
-        if !literal && arg == "--version" { return printed("0.1.0\n") }
-        if !literal && is_option(arg) { extras.push(arg.to_owned()) }
-        else if arg == "formats" { return run_formats(args, i + 1, move extras) }
-        else if arg == "decode" { return run_decode(args, i + 1, move extras) }
-        else if is_command(arg) { return not_ported(arg) }
-        else {
-            let given = kit.pytext.repr_printable(arg)
-            return refused("${usage()}kit: error: argument Command: invalid choice: ${given} (choose from 'formats', 'convert', 'decode', 'compare', 'prepare-fusion', 'publish-fusion', 'research', 'run')\n", 2)
-        }
+        draft.publish() catch { stop => return .Some(stopped(move stop, "saving to")) }
+        return .None
     }
-    refused("${usage()}kit: error: the following arguments are required: Command\n", 2)
+    let done: Option<()> = try report.print()
+    if done.is_none() { return .Some(refused("", 1)) }
+    .None
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let r = if read_args() is .Some(args) { reply(args) } else { unacceptable() }
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, kit.paths.Files, std.sys.FsSys, std.os.Libc, kit.child.Signals, std.sys.ProcSys,
+    } {
+        let r = if read_args() is .Some(args) { prepared(args) } else { unacceptable() }
+        if !r.out.is_empty() { try { std.sys.Stdio.write_out(r.out)? } catch { _ => return 1 } }
+        if r.report is .Some(report) { if deliver(report, r.target, r.overwrite) is .Some(late) { r = move late } }
         if !r.err.is_empty() { try { std.sys.Stdio.write_err_bytes(r.err)? } catch { _ => return 1 } }
-        if !r.out.is_empty() {
-            try { std.sys.Stdio.write_out(r.out)? } catch { _ => return 1 }
-        }
-        if r.decoded is .Some(d) {
-            try { kit.doc.print_decoded(d.doc, d.partial)? } catch { _ => return 1 }
-        }
         r.code
     }
 }

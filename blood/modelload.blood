@@ -1,0 +1,558 @@
+namespace kit.model
+
+/// Turns the tape into typed cells. `stack` and `pairs` are scratch space that every level shares.
+struct Loader { m: Model, marks: Vec<Mark>, stack: Vec<u32>, pairs: Vec<u32> }
+
+/// Python counts two frames for each record or tagged container and one for each list or plain object.
+/// Past this many it raises RecursionError. The margin covers the frames below and above the decoder.
+const MAX_FRAMES: u64 = 940
+
+fn Loader.adopt(mut l: Loader, mark: u64) -> u32 {
+    let c = l.marks[mark].cell
+    match c.tag {
+        .Null => NULL,
+        .False => FALSE,
+        .True => TRUE,
+        _ => l.m.add(c),
+    }
+}
+
+fn Loader.key_is(l: Loader, mark: u32, want: str) -> bool {
+    let c = l.marks[mark.to_u64()].cell
+    let w: [u8] = want
+    c.size.to_u64() == w.len() && l.m.bytes_at(c.at, w.len()) == w
+}
+
+fn Loader.key_text(l: Loader, mark: u32) -> [u8] from { l } {
+    let c = l.marks[mark.to_u64()].cell
+    l.m.bytes_at(c.at, c.size.to_u64())
+}
+
+/// Puts an object's entries on `pairs` as key and value marks. A repeated key keeps its place and takes the last value.
+fn Loader.entries(mut l: Loader, mark: u64) {
+    let base = l.pairs.len()
+    let end = l.marks[mark].end.to_u64()
+    let at = mark + 1
+    let many = l.marks[mark].cell.size > 24
+    let seen: Map<Vec<u8>, u64> = Map.new()
+    while at < end {
+        let value = at + 1
+        let key = l.marks[at].cell
+        let known: Option<u64> = .None
+        if many {
+            let text = l.m.bytes_at(key.at, key.size.to_u64()).to_vec()
+            known = seen.get_cloned(text)
+            if known.is_none() { seen.insert(move text, l.pairs.len()) }
+        } else {
+            let i = base
+            while i < l.pairs.len() {
+                let other = l.marks[l.pairs[i].to_u64()].cell
+                if other.size == key.size && l.m.bytes_at(other.at, other.size.to_u64()) == l.m.bytes_at(key.at, key.size.to_u64()) {
+                    known = .Some(i)
+                    break
+                }
+                i += 2
+            }
+        }
+        if known is .Some(i) { l.pairs[i + 1] = value.to_u32() } else {
+            l.pairs.push(at.to_u32())
+            l.pairs.push(value.to_u32())
+        }
+        at = l.marks[value].end.to_u64()
+    }
+}
+
+fn Loader.find(l: Loader, base: u64, key: str) -> Option<u32> {
+    let i = base
+    while i < l.pairs.len() {
+        if l.key_is(l.pairs[i], key) { return .Some(l.pairs[i + 1]) }
+        i += 2
+    }
+    .None
+}
+
+/// Moves the nodes above `base` on the stack into a new container.
+fn Loader.gather(mut l: Loader, tag: Tag, base: u64) -> u32 {
+    let node = l.m.add_group(tag, l.stack[base..])
+    l.stack.truncate(base)
+    node
+}
+
+fn Loader.list(mut l: Loader, mark: u64, tag: Tag, frames: u64) -> u32 fails { kit.doc.Stop } {
+    let base = l.stack.len()
+    let end = l.marks[mark].end.to_u64()
+    let at = mark + 1
+    while at < end {
+        let node = l.value(at, frames)?
+        l.stack.push(node)
+        at = l.marks[at].end.to_u64()
+    }
+    if tag == .Set || tag == .FrozenSet { l.keep_distinct(base)? }
+    l.gather(tag, base)
+}
+
+/// Python builds a set here, which needs hashable members and drops equal ones.
+fn Loader.keep_distinct(mut l: Loader, base: u64) fails { kit.doc.Stop } {
+    let kept = base
+    for i in base..l.stack.len() {
+        let node = l.stack[i]
+        if l.m.unhashable(node) is .Some(inner) {
+            let outer = l.m.type_name(node)
+            fail failed("TypeError", "cannot use '${outer}' as a set element (unhashable type: '${inner}')")
+        }
+        let known = false
+        for j in base..kept { if l.m.same(l.stack[j], node) { known = true } }
+        if !known {
+            l.stack[kept] = node
+            kept += 1
+        }
+    }
+    l.stack.truncate(kept)
+}
+
+/// The name of the first type that keeps a value from being hashed.
+fn Model.unhashable(m: Model, node: u32) -> Option<str> {
+    match m.cells[node.to_u64()].tag {
+        .List => .Some("list"),
+        .Map => .Some("dict"),
+        .Set => .Some("set"),
+        .Tuple | .Record => {
+            for item in m.links_of(node) {
+                let inner: Option<str> = m.unhashable(item)
+                if inner.is_some() { return inner }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn Model.type_name(m: Model, node: u32) -> str {
+    let c = m.cells[node.to_u64()]
+    match c.tag {
+        .Null => "NoneType",
+        .False | .True => "bool",
+        .Int | .Big => "int",
+        .Real => "float",
+        .Text => "str",
+        .Enum => kit.schema.ENUMS[c.kind.to_u64()].clone(),
+        .Bytes => "bytes",
+        .Tuple => "tuple",
+        .List => "list",
+        .Set => "set",
+        .FrozenSet => "frozenset",
+        .Map => "dict",
+        .Record => kit.schema.RUNTIME[c.kind.to_u64()].clone(),
+    }
+}
+
+/// Python's `==` between two values.
+pub fn Model.same(m: Model, a: u32, b: u32) -> bool {
+    let x = m.cells[a.to_u64()]
+    let y = m.cells[b.to_u64()]
+    match x.tag {
+        .Null => y.tag == .Null,
+        .Text | .Enum => (y.tag == .Text || y.tag == .Enum) && m.text(a) == m.text(b),
+        .False | .True | .Int | .Real => {
+            if x.tag == .Int && y.tag == .Int { return x.at == y.at }
+            let p: Option<f64> = m.number(a)
+            let q: Option<f64> = m.number(b)
+            if p is .Some(u) {
+                if q is .Some(v) {
+                    if u != v { return false }
+                    // An integer past 2**53 may round to a float that it does not equal.
+                    let n = if x.tag == .Int { x.at.to_i64() } else if y.tag == .Int { y.at.to_i64() } else { return true }
+                    return n.to_f64() < 9223372036854775807.0 && n.to_f64().to_i64() == n
+                }
+            }
+            false
+        }
+        .Big => y.tag == .Big && m.text(a) == m.text(b),
+        .Bytes => y.tag == .Bytes && m.text(a) == m.text(b),
+        .Tuple | .List | .Record => {
+            if x.tag != y.tag || x.kind != y.kind || x.size != y.size { return false }
+            let p = m.links_of(a)
+            let q = m.links_of(b)
+            for i in 0..p.len() { if p[i] != q[i] && !m.same(p[i], q[i]) { return false } }
+            true
+        }
+        .Set | .FrozenSet => {
+            if (y.tag != .Set && y.tag != .FrozenSet) || x.size != y.size { return false }
+            for item in m.links_of(a) { if !m.has(m.links_of(b), item) { return false } }
+            true
+        }
+        .Map => {
+            if y.tag != .Map || x.size != y.size { return false }
+            let p = m.links_of(a)
+            let q = m.links_of(b)
+            let i: u64 = 0
+            while i < p.len() {
+                let found = false
+                let j: u64 = 0
+                while j < q.len() {
+                    if m.same(p[i], q[j]) {
+                        found = p[i + 1] == q[j + 1] || m.same(p[i + 1], q[j + 1])
+                        break
+                    }
+                    j += 2
+                }
+                if !found { return false }
+                i += 2
+            }
+            true
+        }
+    }
+}
+
+/// Python's `in` for a short list of nodes.
+pub fn Model.has(m: Model, items: [u32], node: u32) -> bool {
+    for item in items { if item == node || m.same(item, node) { return true } }
+    false
+}
+
+fn Loader.value(mut l: Loader, mark: u64, frames: u64) -> u32 fails { kit.doc.Stop } {
+    let tag = l.marks[mark].cell.tag
+    if tag != .Map && tag != .List { return l.adopt(mark) }
+    if frames > MAX_FRAMES { fail crash("a document nested too deeply") }
+    if tag == .List { return l.list(mark, .List, frames + 1)? }
+    let base = l.pairs.len()
+    l.entries(mark)
+    let node = l.object(base, frames)?
+    l.pairs.truncate(base)
+    node
+}
+
+fn Loader.object(mut l: Loader, base: u64, frames: u64) -> u32 fails { kit.doc.Stop } {
+    if l.pairs.len() == base + 2 {
+        let key = l.pairs[base]
+        let value = l.pairs[base + 1].to_u64()
+        if l.key_is(key, "$$bytes") { return l.bytes(value)? }
+        let tag: Option<Tag> = if l.key_is(key, "$$tuple") { .Some(Tag.Tuple) } else if l.key_is(key, "$$frozenset") { .Some(Tag.FrozenSet) } else if l.key_is(key, "$$set") { .Some(Tag.Set) } else { .None }
+        if tag is .Some(t) {
+            if l.marks[value].cell.tag != .List {
+                let name = std.bytes.to_str(l.key_text(key)) ?? ""
+                fail failed("ValueError", "${name} value must be a list")
+            }
+            return l.list(value, t, frames + 2)?
+        }
+    }
+    let enum_name: Option<u32> = l.find(base, "$$enum")
+    if enum_name is .Some(name) { return l.member(base, name.to_u64(), frames)? }
+    let type_name: Option<u32> = l.find(base, "$$type")
+    if type_name is .Some(name) { return l.record(base, name.to_u64(), frames)? }
+    let from = l.stack.len()
+    let end = l.pairs.len()
+    let i = base
+    while i < end {
+        let key = l.adopt(l.pairs[i].to_u64())
+        let node = l.value(l.pairs[i + 1].to_u64(), frames + 1)?
+        l.stack.push(key)
+        l.stack.push(node)
+        i += 2
+    }
+    l.gather(.Map, from)
+}
+
+fn lookup(names: [str], want: [u8]) -> Option<u16> {
+    let low: u64 = 0
+    let high = names.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let name: [u8] = names[mid]
+        match std.bytes.cmp(name, want) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return .Some(mid.to_u16()),
+        }
+    }
+    .None
+}
+
+fn Loader.member(mut l: Loader, base: u64, name: u64, frames: u64) -> u32 fails { kit.doc.Stop } {
+    let value: Option<u32> = l.find(base, "value")
+    if l.pairs.len() != base + 4 || value.is_none() { fail failed("ValueError", "encoded enum must contain only type and value") }
+    let c = l.marks[name].cell
+    if c.tag != .Text || c.size == 0 { fail failed("ValueError", "encoded enum type must be nonempty text") }
+    let found: Option<u16> = lookup(kit.schema.ENUMS, l.key_text(name.to_u32()))
+    if found is .Some(kind) {
+        let node = l.value((value ?? 0).to_u64(), frames + 1)?
+        let k = kind.to_u64()
+        if l.m.is_text(node) {
+            for i in kit.schema.ENUM_FROM[k].to_u64()..kit.schema.ENUM_FROM[k + 1].to_u64() {
+                if l.m.is_str(node, kit.schema.ENUM_VALUES[i]) {
+                    let text = l.m.cell(node)
+                    return l.m.add(Cell { tag: .Enum, kind, size: text.size, at: text.at })
+                }
+            }
+        }
+        fail failed("ValueError", "${l.m.repr(node)?} is not a valid ${kit.schema.ENUMS[k]}")
+    }
+    fail failed("ValueError", "unknown enum type ${repr_text(l.key_text(name.to_u32()))}")
+}
+
+fn Loader.record(mut l: Loader, base: u64, name: u64, frames: u64) -> u32 fails { kit.doc.Stop } {
+    let c = l.marks[name].cell
+    if c.tag != .Text || c.size == 0 { fail failed("ValueError", "encoded record type must be nonempty text") }
+    let found: Option<u16> = lookup(kit.schema.RECORDS, l.key_text(name.to_u32()))
+    let kind = found ?? 65535
+    if kind == 65535 { fail failed("ValueError", "unknown data type ${repr_text(l.key_text(name.to_u32()))}") }
+    let from = l.stack.len()
+    let first = kit.schema.FIELD_FROM[kind.to_u64()].to_u64()
+    let count = kit.schema.FIELD_FROM[kind.to_u64() + 1].to_u64() - first
+    for _ in 0..count { l.stack.push(ABSENT) }
+    let refused: Option<str> = .None
+    let end = l.pairs.len()
+    let role = false
+    let extension = false
+    let i = base
+    while i < end {
+        let key = l.pairs[i]
+        let value = l.pairs[i + 1].to_u64()
+        i += 2
+        if l.key_is(key, "$$type") { continue }
+        let node = l.value(value, frames + 2)?
+        if kind == kit.schema.T_BREP_PAYLOAD {
+            if l.key_is(key, "role") { role = true }
+            if l.key_is(key, "file_extension") { extension = true }
+        }
+        let slot = field_slot(kind, l.key_text(key))
+        if slot < count { l.stack[from + slot] = node }
+        else if refused.is_none() { refused = .Some(unknown_field(kind, l.key_text(key))?) }
+    }
+    if kind == kit.schema.T_BREP_PAYLOAD && !(role && extension) { l.migrate_payload(from, base, role, extension)? }
+    if refused is .Some(given) {
+        let hint = if suggestion(kind, given) is .Some(near) { ". Did you mean '${near}'?" } else { "" }
+        fail failed("TypeError", "${kit.schema.CLASSES[kind.to_u64()]}.__init__() got an unexpected keyword argument '${given}'${hint}")
+    }
+    l.fill_defaults(kind, from, count)?
+    for i in 0..count {
+        let value = l.stack[from + i]
+        let tag = l.m.cell(value).tag
+        if (kit.schema.FIELD_FLAGS[first + i] & kit.schema.TUPLE) != 0 && tag != .Tuple && tag != .List { l.m.add_spread(value) }
+    }
+    let node = l.m.add_record(kind, l.stack[from..])
+    l.stack.truncate(from)
+    l.m.check_new(kind, node)?
+    node
+}
+
+/// Marks a field that no key filled.
+const ABSENT: u32 = 4294967295
+
+fn field_slot(kind: u16, key: [u8]) -> u64 {
+    let low = kit.schema.ALIAS_FROM[kind.to_u64()].to_u64()
+    let high = kit.schema.ALIAS_FROM[kind.to_u64() + 1].to_u64()
+    while low < high {
+        let mid = (low + high) / 2
+        let name: [u8] = kit.schema.ALIAS_KEY[mid]
+        match std.bytes.cmp(name, key) {
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+            .Equal => return kit.schema.ALIAS_SLOT[mid].to_u64(),
+        }
+    }
+    let other = snake(kind, key)
+    let from = kit.schema.FIELD_FROM[kind.to_u64()].to_u64()
+    for i in from..kit.schema.FIELD_FROM[kind.to_u64() + 1].to_u64() {
+        let name: [u8] = kit.schema.NAMES[kit.schema.FIELD_NAME[i].to_u64()]
+        if other.view_of() == name { return i - from }
+    }
+    255
+}
+
+fn renamed(kind: u16, field: [u8]) -> Option<str> {
+    for item in kit.schema.RENAMED_IN {
+        let name: [u8] = item.1
+        if item.0 == kit.schema.CANONICAL[kind.to_u64()] && name == field { return .Some(item.2.clone()) }
+    }
+    for item in kit.schema.RENAMED {
+        let name: [u8] = item.0
+        if name == field { return .Some(item.1.clone()) }
+    }
+    .None
+}
+
+/// The snake case wire name that Python derives from a key no table lists.
+fn snake(kind: u16, key: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if renamed(kind, key) is .Some(wire) {
+        out.push_str(wire)
+        return move out
+    }
+    let d = if key.len() >= 2 && key[0] == 73 && key[1] == 115 { key[2..] } else { key }
+    for i in 0..d.len() {
+        let upper = d[i] >= 65 && d[i] <= 90
+        if i > 0 && upper {
+            let before = d[i - 1]
+            let after = if i + 1 < d.len() { d[i + 1] } else { 0 }
+            if (before >= 97 && before <= 122) || (before >= 65 && before <= 90 && after >= 97 && after <= 122) { out.push_byte(95) }
+        }
+        out.push_byte(fold_byte(d[i]))
+    }
+    move out
+}
+
+/// The keyword Python passes to the constructor for a key that names no field.
+fn unknown_field(kind: u16, key: [u8]) -> str fails { kit.doc.Stop } {
+    for b in key { if b >= 128 { fail kit.doc.Stop.Unported { why: "a record key that is not ASCII" } } }
+    let text = std.bytes.to_str(key) ?? ""
+    if key.len() > 0 && key[0] >= 65 && key[0] <= 90 && key.find_byte(0, key.len(), 95) == key.len() { return text }
+    for item in kit.schema.RENAMED_IN { if item.0 == kit.schema.CANONICAL[kind.to_u64()] && item.2 == text { return item.1.clone() } }
+    // Python inverts the table, so the last field with a wire name wins.
+    let model: Option<str> = .None
+    for item in kit.schema.RENAMED { if item.1 == text { model = .Some(item.0.clone()) } }
+    if model is .Some(name) { return name.clone() }
+    let out = std.bytes.Bytes.new()
+    let word = false
+    for b in key {
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if b == 95 {
+            word = false
+            continue
+        }
+        out.push_byte(if !letter { b } else if word { fold_byte(b) } else if b >= 97 { b - 32 } else { b })
+        word = letter
+    }
+    owned(out)
+}
+
+fn Loader.fill_defaults(mut l: Loader, kind: u16, from: u64, count: u64) fails { kit.doc.Stop } {
+    let first = kit.schema.FIELD_FROM[kind.to_u64()].to_u64()
+    let missing: Vec<str> = []
+    let keyword: Vec<str> = []
+    for i in 0..count {
+        if l.stack[from + i] != ABSENT { continue }
+        let flags = kit.schema.FIELD_FLAGS[first + i]
+        if (flags & kit.schema.REQUIRED) != 0 {
+            let name = "'${kit.schema.NAMES[kit.schema.FIELD_NAME[first + i].to_u64()]}'"
+            if (flags & kit.schema.KEYWORD_ONLY) != 0 { keyword.push(move name) } else { missing.push(move name) }
+        } else { l.stack[from + i] = l.m.default_value(kit.schema.FIELD_DEFAULT[first + i])? }
+    }
+    if missing.len() + keyword.len() == 0 { return }
+    let names = if missing.len() > 0 { missing } else { keyword }
+    let what = if missing.len() > 0 { "positional" } else { "keyword-only" }
+    let plural = if names.len() == 1 { "" } else { "s" }
+    let listed = ""
+    for i in 0..names.len() {
+        if i > 0 { listed.push(if names.len() == 2 { " and " } else if i + 1 == names.len() { ", and " } else { ", " }) }
+        listed.push(names[i])
+    }
+    fail failed("TypeError", "${kit.schema.CLASSES[kind.to_u64()]}.__init__() missing ${names.len()} required ${what} argument${plural}: ${listed}")
+}
+
+/// The node of a field default. Each one is read once and then shared.
+fn Model.default_value(mut m: Model, id: u8) -> u32 fails { kit.doc.Stop } {
+    let known = m.defaults[id.to_u64()]
+    if known != 0 { return known }
+    let text: [u8] = kit.schema.DEFAULTS[id.to_u64()]
+    if text == b"null" { return NULL }
+    let node = m.read_json(text)?
+    m.defaults[id.to_u64()] = node
+    node
+}
+
+/// Reads interchange JSON into this document's cells and returns its node.
+pub fn Model.read_json(mut m: Model, text: [u8]) -> u32 fails { kit.doc.Stop } {
+    let tape = parse_tape(text)?
+    let shift = EXTRA + m.extra.len()
+    m.extra.push_bytes(text)
+    let late = m.extra.len()
+    m.extra.push_bytes(tape.extra)
+    let marks: Vec<Mark> = []
+    for mark in tape.marks {
+        let c = mark.cell
+        if c.tag == .Text || c.tag == .Big { c.at = if c.at >= EXTRA { c.at + late } else { c.at + shift } }
+        marks.push(Mark { cell: c, end: mark.end })
+    }
+    let l = Loader { m: std.mem.replace(mut m, Model.new([])), marks: move marks, stack: [], pairs: [] }
+    let node = l.value(0, 0)?
+    let Loader { m: back, .. } = move l
+    m = move back
+    node
+}
+
+const BASE64_LOW: [u8; 16] = [7, 6, 6, 6, 6, 6, 6, 6, 6, 6, 14, 26, 30, 30, 30, 26]
+const BASE64_HIGH: [u8; 16] = [2, 2, 4, 8, 1, 16, 1, 16, 2, 2, 2, 2, 2, 2, 2, 2]
+
+fn is_base64(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47
+}
+
+fn base64_error(message: str) -> kit.doc.Stop { failed("Error", message) }
+
+/// Checks base64 as `binascii.a2b_base64` does in strict mode, and keeps the text instead of the bytes.
+fn Loader.bytes(mut l: Loader, mark: u64) -> u32 fails { kit.doc.Stop } {
+    let c = l.marks[mark].cell
+    if c.tag != .Text { fail failed("ValueError", "encoded bytes must be text") }
+    let d = l.m.bytes_at(c.at, c.size.to_u64())
+    let stop = std.bytes.find_stop_nibble(d, 0, d.len(), BASE64_LOW, BASE64_HIGH)
+    let whole = stop == d.len() && d.len() % 4 == 0
+    let padded = stop < d.len() && d.len() % 4 == 0 && d[stop] == 61 && (stop + 1 == d.len() || (stop + 2 == d.len() && d[stop + 1] == 61))
+    if !whole && !padded { fail base64_failure(d) }
+    if padded {
+        // Python ignores the unused low bits and writes them back as zero.
+        let keep = (std.enc.base64_decode_vec(d[d.len() - 4..], .Standard) catch { _ => [] }).len()
+        if keep == 0 || !canonical_tail(d) { return l.rewritten(d.to_vec(), stop) }
+    }
+    l.m.add(Cell { tag: .Bytes, size: c.size, at: c.at })
+}
+
+fn sextet(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b - 65 } else if b >= 97 && b <= 122 { b - 71 } else if b >= 48 && b <= 57 { b + 4 } else if b == 43 { 62 } else { 63 }
+}
+
+fn canonical_tail(d: [u8]) -> bool {
+    let two = d[d.len() - 2] == 61
+    let last = sextet(d[d.len() - (if two { 3u64 } else { 2u64 })])
+    if two { (last & 15) == 0 } else { (last & 3) == 0 }
+}
+
+fn Loader.rewritten(mut l: Loader, move text: Vec<u8>, stop: u64) -> u32 {
+    let letters: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let keep: u8 = if text.len() - stop == 2 { 48 } else { 60 }
+    text[stop - 1] = letters[(sextet(text[stop - 1]) & keep).to_u64()]
+    let node = l.m.add_text(text)
+    let c = l.m.cell(node)
+    l.m.cells[node.to_u64()] = Cell { tag: .Bytes, size: c.size, at: c.at }
+    node
+}
+
+/// The error for base64 text that is known to be bad.
+fn base64_failure(d: [u8]) -> kit.doc.Stop {
+    for b in d { if b >= 128 { return failed("ValueError", "string argument should contain only ASCII characters") } }
+    let quad: u64 = 0
+    let pads: u64 = 0
+    let count: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == 61 {
+            pads += 1
+            if quad >= 2 && quad + pads <= 4 { continue }
+            if quad == 1 { break }
+            return base64_error(if quad == 0 && i == 0 { "Leading padding not allowed" } else { "Excess padding not allowed" })
+        }
+        if !is_base64(b) { return base64_error("Only base64 data is allowed") }
+        if pads > 0 { return base64_error(if quad + pads == 4 { "Excess data after padding" } else { "Discontinuous padding not allowed" }) }
+        quad = (quad + 1) % 4
+        count += 1
+    }
+    if quad == 1 {
+        return base64_error("Invalid base64-encoded string: number of data characters (${count}) cannot be 1 more than a multiple of 4")
+    }
+    base64_error("Incorrect padding")
+}
+
+/// Loads interchange JSON as `interchange.serialization.loads` does. The bytes must be UTF-8.
+pub fn load(move source: Vec<u8>) -> Model fails { kit.doc.Stop } {
+    let tape = parse_tape(source)?
+    let Tape { marks, extra } = move tape
+    let m = Model.new(move source)
+    m.extra = move extra
+    m.cells.reserve(marks.len())
+    m.links.reserve(marks.len())
+    let l = Loader { m: move m, marks: move marks, stack: [], pairs: [] }
+    let root = l.value(0, 0)?
+    let Loader { m: done, .. } = move l
+    done.root = root
+    move done
+}

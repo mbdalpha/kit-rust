@@ -1,0 +1,196 @@
+namespace kit.decode
+
+/// What `kit decode` was asked for. Paths have their home folder filled in.
+pub struct Request {
+    source: str
+    target: Option<str>
+    format: Option<str>
+    configuration: Option<str>
+    layer: str
+    partial: bool
+    stream: Option<str>
+    overwrite: bool
+}
+
+/// A decoded file, ready to print.
+pub enum Report {
+    Document { doc: kit.doc.Doc, partial: bool }
+    Model { model: kit.model.Model, partial: bool }
+    Text { text: std.bytes.Bytes }
+}
+
+const SOURCE_LIMIT: u64 = 268435456
+const STREAM_LIMIT: u64 = 16777216
+const SOLIDWORKS_LIMIT: u64 = 134217728
+
+fn value_error(message: str) -> kit.doc.Stop { kit.paths.failed("ValueError", message) }
+
+/// Text that is empty counts as absent, where Python only tests its truth.
+fn given(value: Option<str>) -> Option<str> {
+    if value is .Some(text) { if text != "" { return .Some(text.clone()) } }
+    .None
+}
+
+/// Refuses a source that is no regular file, is too large, or is also the destination.
+pub fn check_paths(source: str, target: Option<str>) needs { std.sys.Fs, std.sys.FsSys } fails { kit.doc.Stop } {
+    if kit.paths.status(source) is .Some(info) {
+        if info.kind != .File { fail value_error("Source must be an existing regular file") }
+        if info.len > SOURCE_LIMIT { fail value_error("CLI source size exceeds the 256 MiB limit; use the SDK for larger inputs") }
+    } else { fail value_error("Source must be an existing regular file") }
+    if target is .Some(path) { kit.paths.check_alias(source, path)? }
+}
+
+pub fn run(r: Request) -> Report needs { std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    check_paths(r.source, r.target)?
+    if r.layer != "neutral" && (r.partial || r.configuration.is_some()) { fail value_error("--partial and --configuration require --layer neutral") }
+    if r.stream.is_some() && r.layer != "container" { fail value_error("--stream requires --layer container") }
+    if r.layer == "neutral" {
+        let report = neutral(r)?
+        // `convert` never writes this JSON, so only decoding refuses NaN and infinity.
+        if report is .Model { model, .. } { model.check_numbers(model.root)? }
+        return move report
+    }
+    let name = kit.pytext.fold_ascii_key(given(r.format) ?? kit.paths.suffix(r.source))
+    let is_fusion = name == "fusion.f3d" || name == "f3d" || name == ".f3d"
+    if r.layer == "native" {
+        if !is_fusion { fail value_error("Native decoding currently supports Fusion F3D only") }
+        fail kit.doc.Stop.Unported { why: "the native layer of Fusion designs" }
+    }
+    if is_fusion { return Report.Text { text: fusion_view(kit.paths.read(r.source)?, r.stream)? } }
+    match name {
+        "solidworks.sldprt" | "sldprt" | ".sldprt" => Report.Text { text: solidworks_view(kit.paths.read(r.source)?, r.stream, "solidworks.sldprt")? },
+        "solidworks.sldasm" | "sldasm" | ".sldasm" => Report.Text { text: solidworks_view(kit.paths.read(r.source)?, r.stream, "solidworks.sldasm")? },
+        _ => fail value_error("Container decoding supports Fusion F3D and SOLIDWORKS SLDPRT/SLDASM; use --from for other filenames"),
+    }
+}
+
+pub fn neutral(r: Request) -> Report needs { std.sys.Fs, std.tasks.Tasks, kit.paths.Files, std.sys.FsSys, std.os.Libc } fails { kit.doc.Stop } {
+    let options = kit.doc.ReadOptions { partial: r.partial, configuration: r.configuration.clone() }
+    let wanted: Option<kit.readers.Reader> = .None
+    let format: Option<str> = given(r.format)
+    if format is .Some(name) {
+        wanted = kit.readers.named(name)
+        if wanted.is_none() { fail kit.paths.failed("AdapterNotFoundError", "no reader registered for ${name}") }
+    }
+    // Python Kit's readers name the file they cannot open in two ways, and it asks each reader before it picks one.
+    let shown = match wanted {
+        .Some(reader) => if reader == .Json || reader == .Fusion { r.source.clone() } else { kit.paths.real(r.source)? },
+        .None => r.source.clone(),
+    }
+    let data = kit.paths.read(shown) catch {
+        kit.doc.Stop.Failed { kind, message } => fail if format.is_some() { kit.paths.failed(kind, message) } else { kit.readers.no_reader() },
+        stop => fail move stop,
+    }
+    if wanted.is_none() { wanted = kit.readers.pick(r.source, data)? }
+    if wanted is .Some(reader) {
+        if reader == .Json {
+            let model = kit.jsondoc.read(move data, options)?
+            return Report.Model { model: move model, partial: r.partial }
+        }
+        if reader == .Catia {
+            // Only a file that names a Kit document is parsed here, because `read` parses it again.
+            if kit.model.may_embed(data) {
+                let archive = kit.cfv.parse(data.clone()) catch { stop => fail if format.is_some() { move stop } else { kit.readers.unknown(move stop) } }
+                if kit.model.has_manifest(archive) {
+                    let model = kit.model.read_embedded(kit.paths.real(r.source)?, archive, options, format.is_some())?
+                    return Report.Model { model: move model, partial: r.partial }
+                }
+            }
+            if r.configuration is .Some(name) {
+                if name != "Default" && name != "catia:default" { fail kit.model.crash("a configuration that a CATIA file does not have") }
+            }
+        }
+        else if r.configuration.is_some() { fail kit.doc.Stop.Unported { why: "this format with --configuration" } }
+        return Report.Document { doc: kit.readers.read(reader, kit.paths.real(r.source)?, move data, options, format.is_some())?, partial: r.partial }
+    }
+    fail kit.readers.no_reader()
+}
+
+fn field(mut out: std.bytes.Bytes, depth: u64, name: str, first: bool) {
+    out.push_str(if first { "\n" } else { ",\n" })
+    for _ in 0..depth { out.push_str("  ") }
+    out.push_str("\"${name}\": ")
+}
+
+fn stream_field(mut out: std.bytes.Bytes, name: str, data: [u8]) {
+    field(mut out, 1, "stream", false)
+    out.push_str("{")
+    field(mut out, 2, "name", true)
+    kit.pytext.push_json(mut out, name)
+    field(mut out, 2, "encoding", false)
+    out.push_str("\"base64\"")
+    field(mut out, 2, "data", false)
+    out.push_str("\"")
+    kit.doc.push_base64(mut out, data)
+    out.push_str("\"\n  }")
+}
+
+fn header(mut out: std.bytes.Bytes, format: str) {
+    out.push_str("{")
+    field(mut out, 1, "format", true)
+    out.push_str("\"${format}\"")
+    field(mut out, 1, "layer", false)
+    out.push_str("\"container\"")
+}
+
+fn member(mut out: std.bytes.Bytes, first: bool, name: str, numbers: [(str, u64)]) {
+    out.push_str(if first { "\n    {" } else { ",\n    {" })
+    field(mut out, 3, "name", true)
+    kit.pytext.push_json(mut out, name)
+    for item in numbers {
+        field(mut out, 3, item.0, false)
+        out.push_str("${item.1}")
+    }
+}
+
+fn fusion_view(data: Vec<u8>, stream: Option<str>) -> std.bytes.Bytes fails { kit.doc.Stop } {
+    let archive = kit.fusion.open_checked(data)?
+    let out = std.bytes.Bytes.new()
+    header(mut out, "fusion.f3d")
+    field(mut out, 1, "members", false)
+    out.push_str("[")
+    for i in 0..archive.members.len() {
+        let m = archive.members[i]
+        member(mut out, i == 0, m.name, [("offset", m.header), ("size", m.size), ("compressed_size", m.packed), ("compression_method", m.method), ("crc32", m.crc.to_u64())])
+        field(mut out, 3, "directory", false)
+        out.push_str(if m.is_folder() { "true" } else { "false" })
+        out.push_str("\n    }")
+    }
+    out.push_str("\n  ]")
+    if stream is .Some(name) { stream_field(mut out, name, archive.read_member(data, name, STREAM_LIMIT)?) }
+    out.push_str("\n}\n")
+    move out
+}
+
+fn solidworks_view(data: Vec<u8>, stream: Option<str>, format: str) -> std.bytes.Bytes needs { std.tasks.Tasks } fails { kit.doc.Stop } {
+    let archive = kit.solidworks.parse_within(data, SOLIDWORKS_LIMIT)?
+    let out = std.bytes.Bytes.new()
+    header(mut out, format)
+    field(mut out, 1, "file_id", false)
+    out.push_str("${archive.file_id}")
+    field(mut out, 1, "container_version", false)
+    out.push_str("${archive.version}")
+    field(mut out, 1, "members", false)
+    out.push_str("[")
+    for i in 0..archive.streams.len() {
+        let s = archive.streams[i]
+        member(mut out, i == 0, s.name, [("offset", s.offset), ("payload_offset", s.payload_at), ("size", s.size), ("compressed_size", s.packed), ("crc32", s.crc.to_u64())])
+        out.push_str("\n    }")
+    }
+    out.push_str("\n  ]")
+    if stream is .Some(name) {
+        let bytes = archive.require(name)?
+        if bytes.len() > STREAM_LIMIT { fail value_error("Container stream exceeds the 16 MiB limit") }
+        stream_field(mut out, name, bytes)
+    }
+    out.push_str("\n}\n")
+    move out
+}
+
+pub fn Report.print(r: Report) needs { std.sys.Stdio } fails { std.sys.IoError, kit.doc.Stop } {
+    match r {
+        .Document { doc, partial } => kit.doc.print_decoded(doc, partial)?,
+        .Model { model, partial } => model.print_decoded(partial)?,
+        .Text { text } => std.sys.Stdio.write_out(text)?,
+    }
+}

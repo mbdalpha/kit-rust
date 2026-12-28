@@ -1,0 +1,452 @@
+namespace kit.model
+
+fn not_ready(records: str) -> kit.doc.Stop {
+    failed("ValueError", "${records} records are not conversion-ready; use kit decode or kit research for inspection")
+}
+
+/// The feature kind that each definition type belongs to. Other definitions cannot be converted.
+fn definition_kind(kind: u16) -> str {
+    match kind {
+        kit.schema.T_DISTANCE_EXTRUDE | kit.schema.T_DISTANCE_CUT | kit.schema.T_PLANE_EXTRUDE => "extrusion",
+        kit.schema.T_ANGULAR_REVOLVE | kit.schema.T_PLANE_REVOLVE => "revolution",
+        kit.schema.T_BOUND_CONSTRUCTION_PLANE => "reference",
+        kit.schema.T_BOUND_SCALE => "scale",
+        kit.schema.T_FACE_OFFSET => "offset",
+        kit.schema.T_COMBINE_FEATURE => "boolean",
+        _ => "",
+    }
+}
+
+/// Whether a part read from SOLIDWORKS can be written again after an exact comparison.
+fn Model.is_cold_read(m: Model, node: u32) -> bool fails { kit.doc.Stop } {
+    let source = m.get(node, kit.schema.N_SOURCE)?
+    m.field_is(source, kit.schema.N_FORMAT_ID, "solidworks.sldprt")? && m.field_is(source, kit.schema.N_CONTAINER_VERSION, "4")?
+        && m.meta_is(node, "solidworks_source_format_id", "solidworks.sldprt")?
+}
+
+fn Model.meta(m: Model, node: u32, key: str) -> u32 fails { kit.doc.Stop } {
+    let map = m.get(node, kit.schema.N_METADATA)?
+    if m.cell(map).tag != .Map { fail crash("metadata that is no mapping") }
+    m.entry(map, key) ?? NULL
+}
+
+fn Model.meta_is(m: Model, node: u32, key: str, word: str) -> bool fails { kit.doc.Stop } { m.is_str(m.meta(node, key)?, word) }
+
+/// Refuses documents that `kit convert` cannot carry over, as Python's `CheckPortable` does.
+pub fn Model.check_portable(m: Model, is_part_writer: bool) fails { kit.doc.Stop } {
+    if is_part_writer && m.is_cold_read(m.root)? { return }
+    let parts = m.documents(m.root)?
+    for part in parts {
+        m.check_records(part)?
+        m.check_assembly(part)?
+        let brep = m.get(part, kit.schema.N_BREP)?
+        if brep != NULL {
+            for name in [kit.schema.N_CURVES, kit.schema.N_PCURVES, kit.schema.N_SURFACES] {
+                for item in m.items(brep, name)? {
+                    let c = m.cell(item)
+                    if c.tag != .Record { continue }
+                    match c.kind {
+                        kit.schema.T_NATIVE_CURVE | kit.schema.T_NATIVE_PCURVE | kit.schema.T_NATIVE_SURFACE => fail not_ready(kit.schema.RUNTIME[c.kind.to_u64()]),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !is_part_writer { m.check_generators(part)? }
+    }
+    m.check_retained()?
+    if !is_part_writer { for part in parts { m.check_contract(part)? } }
+    for part in parts {
+        let assembly = m.get(part, kit.schema.N_ASSEMBLY)?
+        if assembly != NULL { if m.truth(m.get(assembly, kit.schema.N_INSTANCES)?) { fail not_ready("UnqualifiedAssembly") } }
+        if !m.truth(m.get(part, kit.schema.N_FEATURE_TIMELINE)?) { fail not_ready("MissingFeatureHistory") }
+    }
+}
+
+fn Model.check_records(m: Model, part: u32) fails { kit.doc.Stop } {
+    let freecad = m.meta(part, "freecad")?
+    let steps = m.items(part, kit.schema.N_FEATURE_TIMELINE)?
+    let native = false
+    for step in steps { if m.is_record(m.get(step, kit.schema.N_DEFINITION)?, kit.schema.T_NATIVE_FEATURE_DEFINITION) { native = true } }
+    let shapes = false
+    for sketch in m.items(part, kit.schema.N_SKETCHES)? {
+        for entity in m.items(sketch, kit.schema.N_ENTITIES)? { if m.is_record(m.get(entity, kit.schema.N_GEOMETRY)?, kit.schema.T_NATIVE_GEOMETRY) { shapes = true } }
+    }
+    if m.cell(freecad).tag == .Map {
+        if m.truth(m.entry(freecad, "objects") ?? NULL) { fail not_ready("CapturedObjects") }
+        if m.truth(m.entry(freecad, "external_documents") ?? NULL) { fail not_ready("ExternalDocuments") }
+    }
+    if m.meta_is(part, "kit.research_read_status", "unqualified")? { fail not_ready("UnqualifiedResearch") }
+    if native { fail not_ready("NativeFeature") }
+    if shapes { fail not_ready("NativeGeometry") }
+    if m.truth(m.get(part, kit.schema.N_BREP_PAYLOADS)?) { fail not_ready("RetainedPayload") }
+    if steps.len() == 0 {
+        let has_shape = m.get(part, kit.schema.N_BREP)? != NULL || m.truth(m.get(part, kit.schema.N_MESHES)?)
+            || m.truth(m.get(part, kit.schema.N_BODIES)?) || m.truth(m.get(part, kit.schema.N_SKETCHES)?)
+        if has_shape { fail not_ready("MissingFeatureHistory") }
+    }
+}
+
+/// An attribute of a record's own `attributes` mapping.
+fn Model.attribute(m: Model, node: u32, key: str) -> u32 fails { kit.doc.Stop } {
+    let map = m.get(node, kit.schema.N_ATTRIBUTES)?
+    if m.cell(map).tag != .Map { fail crash("attributes that are no mapping") }
+    m.entry(map, key) ?? NULL
+}
+
+fn Model.check_assembly(m: Model, part: u32) fails { kit.doc.Stop } {
+    let assembly = m.get(part, kit.schema.N_ASSEMBLY)?
+    if assembly == NULL { return }
+    let instances = m.items(assembly, kit.schema.N_INSTANCES)?
+    let owners: Vec<u32> = []
+    for item in instances { owners.push(m.get(item, kit.schema.N_OWNER_DEFINITION_ID)?) }
+    let partial = false
+    for item in m.items(assembly, kit.schema.N_DEFINITIONS)? {
+        let kind = m.get(item, kit.schema.N_KIND)?
+        if m.is_str(kind, "native") || m.attribute(item, "source_resolved")? == FALSE || m.is_str(m.attribute(item, "source_resolution")?, "deferred") {
+            partial = true
+            break
+        }
+        if m.is_str(kind, "part") || m.is_str(kind, "reference") {
+            let filled = m.truth(m.get(item, kit.schema.N_DOCUMENT_ID)?) || m.truth(m.get(item, kit.schema.N_BODY_IDS)?)
+                || m.truth(m.get(item, kit.schema.N_MESH_IDS)?) || m.has(owners, m.get(item, kit.schema.N_ID)?)
+            if !filled {
+                partial = true
+                break
+            }
+        }
+    }
+    if !partial { for item in instances { if m.attribute(item, "transform_resolved")? == FALSE { partial = true } } }
+    if !partial {
+        for key in ["transform_status", "constraint_status"] {
+            let state = m.attribute(assembly, key)?
+            if m.is_str(state, "native-only") || m.is_str(state, "native_only") || m.is_str(state, "unresolved") { partial = true }
+        }
+    }
+    if partial { fail not_ready("IncompleteAssembly") }
+}
+
+/// Refuses a history that does not build its bodies from closed sketches. Validation has already checked every definition.
+fn Model.check_generators(m: Model, part: u32) fails { kit.doc.Stop } {
+    let profiles = m.profile_sketches(part)?
+    let sketches = m.items(part, kit.schema.N_SKETCHES)?
+    let hidden: Vec<u32> = []
+    for item in m.items(part, kit.schema.N_CONFIGURATIONS)? { for id in m.each(m.get(item, kit.schema.N_SUPPRESSED_FEATURE_IDS)?, false)? { hidden.push(id) } }
+    let steps: Vec<(f64, u64, u32)> = []
+    for step in m.items(part, kit.schema.N_FEATURE_TIMELINE)? {
+        let order = m.get(step, kit.schema.N_ORDER)?
+        let place: Option<f64> = m.number(order)
+        if place.is_none() || m.cell(order).tag == .Big { fail crash("a feature order that is no number") }
+        steps.push((place ?? 0.0, steps.len(), step))
+    }
+    steps.sort_by(|a, b| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    let active: Vec<u32> = []
+    let generators: Vec<u32> = []
+    // Each sketch with a reference feature that places it.
+    let placed: Vec<(u32, u32)> = []
+    for item in steps {
+        let step = item.2
+        let kind = m.get(step, kit.schema.N_KIND)?
+        let definition = m.get(step, kit.schema.N_DEFINITION)?
+        let sketch_id = m.get(step, kit.schema.N_SKETCH_ID)?
+        let is_reference = m.is_str(kind, "reference")
+        let sketch: Option<u32> = if sketch_id == NULL { .None } else { m.last_with_id(sketches, sketch_id)? }
+        let good = !m.is_str(kind, "native") && !m.is_str(kind, "imported")
+        if definition == NULL { if !is_reference || sketch.is_none() { good = false } }
+        else { good = good && m.cell(definition).tag == .Record && m.is_str(kind, definition_kind(m.cell(definition).kind)) }
+        if !good { fail not_ready("IncompleteFeature") }
+        let id = m.get(step, kit.schema.N_ID)?
+        let inputs = m.each(m.get(step, kit.schema.N_INPUT_FEATURE_IDS)?, false)?
+        let off = m.truth(m.get(step, kit.schema.N_SUPPRESSED)?) || m.has(hidden, id)
+        for state in m.each(m.get(step, kit.schema.N_CONFIGURATION_STATES)?, false)? { if m.truth(m.get(state, kit.schema.N_SUPPRESSED)?) { off = true } }
+        for input in inputs { if !m.has(active, input) { off = true } }
+        if off { continue }
+        active.push(id)
+        if is_reference {
+            if definition == NULL { if sketch is .Some(node) { if !m.truth(m.get(node, kit.schema.N_SUPPRESSED)?) { placed.push((sketch_id, id)) } } }
+            continue
+        }
+        if !m.can_generate(step, definition, inputs, profiles, placed, generators)? { fail not_ready("IncompleteFeature") }
+        generators.push(id)
+    }
+    let bad = (steps.len() > 0 && active.len() == 0) || m.truth(m.get(part, kit.schema.N_MESHES)?)
+    for sketch in sketches {
+        let found = false
+        for pair in placed { if m.same(pair.0, m.get(sketch, kit.schema.N_ID)?) { found = true } }
+        if !found { bad = true }
+    }
+    let bodies = m.items(part, kit.schema.N_BODIES)?
+    for body in bodies { if !m.has(generators, m.get(body, kit.schema.N_FINAL_FEATURE_ID)?) { bad = true } }
+    let brep = m.get(part, kit.schema.N_BREP)?
+    if brep != NULL {
+        let shapes = m.items(brep, kit.schema.N_BODIES)?
+        if shapes.len() == 0 { bad = true }
+        for shape in shapes {
+            let known = false
+            for body in bodies { if m.same(m.get(body, kit.schema.N_ID)?, m.get(shape, kit.schema.N_DESIGN_BODY_ID)?) { known = true } }
+            if !known { bad = true }
+        }
+    }
+    if bad { fail not_ready("IncompleteFeature") }
+}
+
+fn Model.last_with_id(m: Model, items: [u32], id: u32) -> Option<u32> fails { kit.doc.Stop } {
+    let found: Option<u32> = .None
+    for item in items { if m.same(m.get(item, kit.schema.N_ID)?, id) { found = .Some(item) } }
+    found
+}
+
+fn Model.can_generate(m: Model, step: u32, definition: u32, inputs: [u32], profiles: Vec<u32>, placed: Vec<(u32, u32)>, generators: Vec<u32>) -> bool fails { kit.doc.Stop } {
+    let distinct_generators: Vec<u32> = []
+    for id in inputs { if m.has(generators, id) && !m.has(distinct_generators, id) { distinct_generators.push(id) } }
+    let sketch = m.get(step, kit.schema.N_SKETCH_ID)?
+    let is_placed = false
+    for pair in placed { if m.same(pair.0, sketch) && m.has(inputs, pair.1) { is_placed = true } }
+    let operation = m.get(step, kit.schema.N_OPERATION)?
+    match m.cell(definition).kind {
+        kit.schema.T_DISTANCE_CUT => m.is_str(operation, "cut") && m.has(profiles, sketch) && is_placed && distinct_generators.len() > 0,
+        kit.schema.T_DISTANCE_EXTRUDE | kit.schema.T_PLANE_EXTRUDE | kit.schema.T_ANGULAR_REVOLVE | kit.schema.T_PLANE_REVOLVE =>
+            m.is_str(operation, "create") && m.has(profiles, sketch) && is_placed,
+        kit.schema.T_COMBINE_FEATURE => {
+            let own = m.get(definition, kit.schema.N_OPERATION)?
+            (m.is_str(own, "join") || m.is_str(own, "cut") || m.is_str(own, "intersect")) && (operation == NULL || m.same(operation, own)) && distinct_generators.len() >= 2
+        }
+        _ => distinct_generators.len() > 0,
+    }
+}
+
+/// The ids of the sketches that hold one closed profile of a supported form.
+fn Model.profile_sketches(m: Model, part: u32) -> Vec<u32> fails { kit.doc.Stop } {
+    let found: Vec<u32> = []
+    for sketch in m.items(part, kit.schema.N_SKETCHES)? {
+        let loops = m.get(sketch, kit.schema.N_CLOSED_PROFILE_ENTITY_IDS)?
+        if m.truth(m.get(sketch, kit.schema.N_SUPPRESSED)?) || m.length(loops)? != 1 { continue }
+        let entities = m.items(sketch, kit.schema.N_ENTITIES)?
+        let ids: Vec<u32> = []
+        let repeats = false
+        for entity in entities {
+            m.check_kind(entity)?
+            let id = m.get(entity, kit.schema.N_ID)?
+            if m.has(ids, id) { repeats = true }
+            ids.push(id)
+        }
+        if repeats { continue }
+        let group = m.each(m.each(loops, false)?[0], false)?
+        if group.len() < 1 || group.len() > 4 { continue }
+        let members: Vec<u32> = []
+        let seen: Vec<u32> = []
+        let good = true
+        for id in group {
+            if m.has(seen, id) { good = false }
+            seen.push(id)
+            let entity: Option<u32> = m.last_with_id(entities, id)?
+            if entity is .Some(node) { members.push(node) } else { good = false }
+        }
+        if good { if m.is_closed_profile(members)? { found.push(m.get(sketch, kit.schema.N_ID)?) } }
+    }
+    move found
+}
+
+fn Model.is_closed_profile(m: Model, members: Vec<u32>) -> bool fails { kit.doc.Stop } {
+    for entity in members { if m.truth(m.get(entity, kit.schema.N_CONSTRUCTION)?) { return false } }
+    let shapes: Vec<u32> = []
+    for entity in members { shapes.push(m.get(entity, kit.schema.N_GEOMETRY)?) }
+    if members.len() == 1 {
+        if !m.is_str(m.get(members[0], kit.schema.N_KIND)?, "circle") || !m.is_record(shapes[0], kit.schema.T_CIRCLE_GEOMETRY) { return false }
+        let center = m.get(shapes[0], kit.schema.N_CENTER)?
+        if !m.is_record(center, kit.schema.T_VECTOR2) { return false }
+        let radius = m.get(shapes[0], kit.schema.N_RADIUS)?
+        for value in [m.get(center, kit.schema.N_X)?, m.get(center, kit.schema.N_Y)?, radius] {
+            if !m.is_plain_number(value) { return false }
+            if m.cell(value).tag == .Big { fail crash("a profile number past the largest float") }
+            if !std.f64.is_finite(m.real(value)?) { return false }
+        }
+        return m.real(radius)? > 0.0
+    }
+    if members.len() < 3 { return false }
+    let ends: Vec<([f64; 2], [f64; 2])> = []
+    for i in 0..members.len() {
+        if !m.is_str(m.get(members[i], kit.schema.N_KIND)?, "line") || !m.is_record(shapes[i], kit.schema.T_LINE_GEOMETRY) { return false }
+    }
+    for shape in shapes {
+        let start: Option<[f64; 2]> = m.flat_point(m.get(shape, kit.schema.N_START)?)?
+        let end: Option<[f64; 2]> = m.flat_point(m.get(shape, kit.schema.N_END)?)?
+        if start is .Some(a) { if end is .Some(b) { ends.push((a, b)) } else { return false } } else { return false }
+    }
+    is_simple_ring(ends)?
+}
+
+/// A finite point of a sketch.
+fn Model.flat_point(m: Model, node: u32) -> Option<[f64; 2]> fails { kit.doc.Stop } {
+    if !m.is_record(node, kit.schema.T_VECTOR2) { return .None }
+    let out: [f64; 2] = [0.0, 0.0]
+    let names = [kit.schema.N_X, kit.schema.N_Y]
+    for i in 0..2u64 {
+        let value = m.get(node, names[i])?
+        if !m.is_plain_number(value) { return .None }
+        // Integers past 2**53 lose digits as floats, which would change the exact tests below.
+        if m.cell(value).tag == .Big { fail crash("a profile number past the largest float") }
+        let x = m.real(value)?
+        if !std.f64.is_finite(x) { return .None }
+        if m.cell(value).tag == .Int && x.abs() > 9007199254740992.0 { fail kit.doc.Stop.Unported { why: "a sketch with integers past 2**53" } }
+        out[i] = x
+    }
+    .Some(out)
+}
+
+fn meets(a: [f64; 2], b: [f64; 2]) -> bool { a[0] == b[0] && a[1] == b[1] }
+
+struct Grid { x: std.bigint.BigInt, y: std.bigint.BigInt }
+
+/// The exact sign of the turn from `a` over `b` to `c`.
+fn turn(a: Grid, b: Grid, c: Grid) -> std.bigint.BigInt { b.x.sub(a.x).mul(c.y.sub(a.y)).sub(b.y.sub(a.y).mul(c.x.sub(a.x))) }
+
+fn sign(n: std.bigint.BigInt) -> i64 { if n.is_zero() { 0 } else if n.is_neg() { -1 } else { 1 } }
+
+fn between(a: std.bigint.BigInt, b: std.bigint.BigInt, x: std.bigint.BigInt) -> bool { sign(x.sub(a)) * sign(x.sub(b)) <= 0 }
+
+fn on_segment(a: Grid, b: Grid, p: Grid) -> bool { between(a.x, b.x, p.x) && between(a.y, b.y, p.y) }
+
+fn crosses(a: Grid, b: Grid, c: Grid, d: Grid) -> bool {
+    let c_turn = sign(turn(a, b, c))
+    let d_turn = sign(turn(a, b, d))
+    let a_turn = sign(turn(c, d, a))
+    let b_turn = sign(turn(c, d, b))
+    (c_turn * d_turn < 0 && a_turn * b_turn < 0) || (c_turn == 0 && on_segment(a, b, c)) || (d_turn == 0 && on_segment(a, b, d))
+        || (a_turn == 0 && on_segment(c, d, a)) || (b_turn == 0 && on_segment(c, d, b))
+}
+
+/// Whether lines join into one simple polygon with an area, by exact arithmetic.
+fn is_simple_ring(lines: Vec<([f64; 2], [f64; 2])>) -> bool fails { kit.doc.Stop } {
+    for line in lines { if meets(line.0, line.1) { return false } }
+    let points: Vec<[f64; 2]> = [lines[0].0, lines[0].1]
+    for i in 1..lines.len() {
+        let last = points[points.len() - 1]
+        if meets(lines[i].0, last) { points.push(lines[i].1) } else if meets(lines[i].1, last) { points.push(lines[i].0) } else { return false }
+    }
+    let end = points.try_pop() ?? [0.0, 0.0]
+    if !meets(end, points[0]) { return false }
+    let n = points.len()
+    for i in 0..n { for j in 0..i { if meets(points[i], points[j]) { return false } } }
+    let grid: Vec<Grid> = []
+    for p in points { grid.push(Grid { x: exact(p[0]), y: exact(p[1]) }) }
+    for i in 0..n {
+        let next = (i + 1) % n
+        if turn(grid[(i + n - 1) % n], grid[i], grid[next]).is_zero() { return false }
+        for other in i + 2..n {
+            if i == 0 && other == n - 1 { continue }
+            if crosses(grid[i], grid[next], grid[other], grid[(other + 1) % n]) { return false }
+        }
+    }
+    let twice = std.bigint.BigInt.zero()
+    let around = 0.0
+    for i in 2..n { twice = twice.add(turn(grid[0], grid[i - 1], grid[i])) }
+    for i in 0..n {
+        let next = points[(i + 1) % n]
+        around += hypot(points[i][0] - next[0], points[i][1] - next[1], 0.0)
+    }
+    // An area that no float can hold fails in Python too.
+    let area = quotient(twice.abs(), std.bigint.BigInt.one().shl(2149)) catch { stop => match move stop {
+        .Failed { .. } => return false,
+        other => fail move other,
+    } }
+    area > 0.0 && std.f64.is_finite(around) && around > 0.0
+}
+
+/// Which enum lists the kinds of an open record type.
+fn kind_list(kind: u16) -> str {
+    match kind {
+        kit.schema.T_COMPONENT_DEFINITION => "ComponentKind",
+        kit.schema.T_MATE_CONSTRAINT => "MateKind",
+        kit.schema.T_MATE_ENTITY => "MateEntityKind",
+        kit.schema.T_SKETCH_ENTITY => "GeometryKind",
+        kit.schema.T_SKETCH_CONSTRAINT => "ConstraintKind",
+        _ => "",
+    }
+}
+
+/// Refuses a record whose kind is not one that every format knows.
+fn Model.check_kind(m: Model, node: u32) fails { kit.doc.Stop } {
+    let list = kind_list(m.cell(node).kind)
+    if list == "" { return }
+    let kind = m.get(node, kit.schema.N_KIND)?
+    if m.is_text(kind) && !m.is_str(kind, "native") {
+        for i in 0..kit.schema.ENUMS.len() {
+            if kit.schema.ENUMS[i] != list { continue }
+            for k in kit.schema.ENUM_FROM[i].to_u64()..kit.schema.ENUM_FROM[i + 1].to_u64() { if m.is_str(kind, kit.schema.ENUM_VALUES[k]) { return } }
+        }
+    }
+    fail not_ready("NativeRecord")
+}
+
+/// Refuses bytes and unknown kinds anywhere in the document, looking at the last field first as Python does.
+fn Model.check_retained(m: Model) fails { kit.doc.Stop } {
+    let pending: Vec<u32> = [m.root]
+    let first: Option<kit.doc.Stop> = .None
+    let kinds: u64 = 0
+    while pending.try_pop() is .Some(node) {
+        let c = m.cell(node)
+        let found: Option<kit.doc.Stop> = .None
+        let mark: u64 = 0
+        match c.tag {
+            .Record => {
+                if kind_list(c.kind) != "" {
+                    m.check_kind(node) catch { stop => {
+                        found = .Some(move stop)
+                        mark = 1
+                    } }
+                }
+                push_links(mut pending, m.links_of(node))
+            }
+            .Bytes => {
+                found = .Some(not_ready("RetainedMetadata"))
+                mark = 2
+            }
+            .Map => {
+                if m.entry(node, "solidworks_source_bytes").is_some() {
+                    found = .Some(not_ready("RetainedMetadata"))
+                    mark = 2
+                }
+                let links = m.links_of(node)
+                let i: u64 = 1
+                while i < links.len() {
+                    pending.push(links[i])
+                    i += 2
+                }
+            }
+            .Tuple | .List | .Set | .FrozenSet => push_links(mut pending, m.links_of(node)),
+            _ => {}
+        }
+        if move found is .Some(stop) {
+            if !m.is_derived { fail move stop }
+            kinds = kinds | mark
+            if first.is_none() { first = .Some(move stop) }
+        }
+    }
+    // Mappings of a converted document lost their order, so which of two problems comes first is unknown.
+    if kinds == 3 { fail kit.doc.Stop.Unported { why: "a document with both retained bytes and unknown kinds" } }
+    if move first is .Some(stop) { fail move stop }
+}
+
+/// Refuses geometry without driving dimensions or without one contract that can regenerate it.
+fn Model.check_contract(m: Model, part: u32) fails { kit.doc.Stop } {
+    let sketches = m.items(part, kit.schema.N_SKETCHES)?
+    let bare = !m.truth(m.get(part, kit.schema.N_BODIES)?) && m.get(part, kit.schema.N_BREP)? == NULL && sketches.len() == 0
+        && !m.truth(m.get(part, kit.schema.N_SUPPORT_PLANES)?)
+    if bare { return }
+    for sketch in sketches {
+        let driven = false
+        for item in m.items(sketch, kit.schema.N_CONSTRAINTS)? {
+            if m.truth(m.get(item, kit.schema.N_DRIVING)?) && !m.truth(m.get(item, kit.schema.N_SUPPRESSED)?)
+                && m.has(m.each(m.get(sketch, kit.schema.N_PARAMETER_IDS)?, false)?, m.get(item, kit.schema.N_PARAMETER_ID)?) {
+                driven = true
+                break
+            }
+        }
+        if !driven { fail not_ready("UnqualifiedGeometry") }
+    }
+    let map = m.get(part, kit.schema.N_METADATA)?
+    let authoring = m.entry(map, "fusion.authoring").is_some()
+    if authoring == m.entry(map, "fusion.native_state").is_some() { fail not_ready("UnqualifiedGeometry") }
+    fail kit.doc.Stop.Unported { why: "a document with a Fusion contract" }
+}
