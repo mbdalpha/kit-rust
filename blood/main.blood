@@ -107,18 +107,9 @@ fn not_ported(what: str) -> Reply { refused("kit: ${what} is not ported to Blood
 fn stopped(move stop: kit.doc.Stop) -> Reply {
     match move stop {
         .Refused { message } => failure("CfvTwoFormat", message),
+        .Failed { kind, message } => failure(kind, message),
         .Unported { why } => not_ported("decoding ${why}"),
     }
-}
-
-fn has(d: [u8], needle: [u8]) -> bool { kit.cfv.find(d, needle).is_some() }
-
-/// Whether a reader other than CATIA might also claim these bytes.
-fn is_contested(path: str, d: [u8]) -> bool {
-    let head = d[0..std.num.min(d.len(), 4096)]
-    let tail = d[if d.len() > 65557 { d.len() - 65557 } else { 0 }..d.len()]
-    has(tail, b"PK\x05\x06") || (has(head, b"\"$type\"") && has(head, b"\"CadDocument\""))
-        || kit.product.lower(path).ends_with(".json")
 }
 
 fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
@@ -133,29 +124,20 @@ fn decode_file(given: str, format: Option<str>, partial: bool) -> Reply needs { 
     if info.len > 268435456 {
         return value_error("CLI source size exceeds the 256 MiB limit; use the SDK for larger inputs")
     }
-    let explicit = format.is_some()
-    if format is .Some(name) {
-        if kit.pytext.fold_ascii_key(name) != "catia.v5" { return not_ported("decoding with --from ${name}") }
-    }
     let data = std.sys.Fs.read(path) catch { _ => return not_ported("decoding an unreadable file") }
-    if !explicit {
-        if !kit.cfv.has_magic(data) { return not_ported("decoding formats other than CATIA V5") }
-        if is_contested(trimmed, data) { return not_ported("decoding a file that several readers may claim") }
-    }
+    let options = kit.doc.ReadOptions { partial }
     try {
-        let archive = kit.doc.catia_probe(move data)?
-        let reader = kit.doc.CatiaReader.new()
-        try {
-            let doc = reader.document(path, move archive, [])?
+        let reader: Option<kit.readers.Reader> = .None
+        if format is .Some(name) {
+            reader = kit.readers.named(name)
+            if reader.is_none() { return not_ported("decoding with --from ${name}") }
+        } else { reader = kit.readers.pick(trimmed, data)? }
+        if reader is .Some(chosen) {
+            let doc = kit.readers.read(chosen, path, move data, options, format.is_some())?
             return Reply { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), code: 0, decoded: .Some(Decoded { doc: move doc, partial }) }
-        } catch { stop => return stopped(move stop) }
-    } catch {
-        kit.doc.Stop.Refused { message } => {
-            if explicit { failure("CfvTwoFormat", message) }
-            else { failure("AdapterNotFoundError", "no reader recognizes the source") }
         }
-        kit.doc.Stop.Unported { why } => not_ported("decoding ${why}"),
-    }
+        return stopped(kit.readers.no_reader())
+    } catch { stop => return stopped(move stop) }
 }
 
 fn decode_error(message: str) -> Reply {

@@ -1,0 +1,12 @@
+namespace kit.fusion
+
+/// How sure the Fusion reader is that it can read `data`, from 0 to 1.
+pub fn confidence(_path: str, data: [u8]) -> f64 fails { kit.doc.Stop } {
+    if std.bytes.find(data, 0, data.len(), b"PK\x05\x06") < data.len() && std.bytes.find(data, 0, data.len(), b"Design") < data.len() { fail kit.cfv.unported("Fusion files") }
+    0.0
+}
+
+pub fn read(_path: str, move _data: Vec<u8>, _options: kit.doc.ReadOptions) -> kit.doc.Doc
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kit.doc.Stop } {
+    fail kit.cfv.unported("Fusion files")
+}

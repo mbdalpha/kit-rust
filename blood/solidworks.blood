@@ -1,0 +1,15 @@
+namespace kit.solidworks
+
+/// Whether these are the version bytes of a container this reader accepts.
+fn is_version(_version: [u8]) -> bool { false }
+
+/// How sure the SOLIDWORKS reader is that it can read `data`, from 0 to 1.
+pub fn confidence(_path: str, data: [u8]) -> f64 fails { kit.doc.Stop } {
+    if data.len() >= 8 && is_version(data[4..8]) { fail kit.cfv.unported("SOLIDWORKS files") }
+    0.0
+}
+
+pub fn read(_path: str, move _data: Vec<u8>, _options: kit.doc.ReadOptions) -> kit.doc.Doc
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kit.doc.Stop } {
+    fail kit.cfv.unported("SOLIDWORKS files")
+}

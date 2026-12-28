@@ -1,7 +1,11 @@
 namespace kit.doc
 
 /// A failure Python Kit also reports, or an input this port does not cover yet.
-pub enum Stop { Refused { message: str }, Unported { why: str } }
+/// `Refused` is a damaged CATIA container. `Failed` names the Python exception class.
+pub enum Stop { Refused { message: str }, Failed { kind: str, message: str }, Unported { why: str } }
+
+/// What `kit decode` passes to every reader.
+pub struct ReadOptions { partial: bool = false, configuration: Option<str> = .None }
 
 pub struct Field { key: str, value: Node }
 

@@ -1,0 +1,67 @@
+namespace kit.readers
+
+@derive(Copy, Eq)
+pub enum Reader { Catia, FreeCad, Fusion, Json, Solidworks }
+
+/// The reader that an explicit format name selects.
+pub fn named(name: str) -> Option<Reader> {
+    match kit.pytext.fold_ascii_key(name) {
+        "catia.v5" => .Some(Reader.Catia),
+        "freecad.fcstd" => .Some(Reader.FreeCad),
+        "fusion.f3d" | "f3d" => .Some(Reader.Fusion),
+        "interchange.json" => .Some(Reader.Json),
+        "solidworks.sldprt" | "solidworks.sldasm" => .Some(Reader.Solidworks),
+        _ => .None,
+    }
+}
+
+/// The reader that is surest about these bytes, or `.None` when no reader knows them.
+/// CATIA is only recognised by its magic here, because its probe takes the bytes.
+pub fn pick(path: str, data: [u8]) -> Option<Reader> fails { kit.doc.Stop } {
+    let found: [(Reader, f64); 5] = [
+        (Reader.Catia, if kit.cfv.has_magic(data) { 1.0 } else { 0.0 }),
+        (Reader.FreeCad, kit.freecad.confidence(path, data)?),
+        (Reader.Fusion, kit.fusion.confidence(path, data)?),
+        (Reader.Json, kit.jsondoc.confidence(path, data)?),
+        (Reader.Solidworks, kit.solidworks.confidence(path, data)?),
+    ]
+    let best: Option<Reader> = .None
+    let top = 0.0
+    let claims: u64 = 0
+    for item in found {
+        if item.1 > 0.0 { claims += 1 }
+        if item.1 > top {
+            best = .Some(item.0)
+            top = item.1
+        }
+    }
+    if claims > 1 { fail kit.cfv.unported("a file that several readers claim") }
+    best
+}
+
+/// Reads a document. A CATIA file that fails its probe reports `unknown`, as Python does when it picks the reader.
+pub fn read(reader: Reader, path: str, move data: Vec<u8>, options: kit.doc.ReadOptions, explicit: bool) -> kit.doc.Doc
+    needs { std.sys.Fs, std.tasks.Tasks } fails { kit.doc.Stop } {
+    match reader {
+        .Catia => {
+            let archive = kit.doc.catia_probe(move data) catch { stop => fail if explicit { move stop } else { unknown(move stop) } }
+            let catia = kit.doc.CatiaReader.new()
+            catia.document(path, move archive, [])?
+        }
+        .FreeCad => kit.freecad.read(path, move data, options)?,
+        .Fusion => kit.fusion.read(path, move data, options)?,
+        .Json => kit.jsondoc.read(path, move data, options)?,
+        .Solidworks => kit.solidworks.read(path, move data, options)?,
+    }
+}
+
+fn unknown(move stop: kit.doc.Stop) -> kit.doc.Stop {
+    match move stop {
+        .Unported { why } => kit.doc.Stop.Unported { why },
+        _ => no_reader(),
+    }
+}
+
+pub fn no_reader() -> kit.doc.Stop {
+    kit.doc.Stop.Failed { kind: "AdapterNotFoundError", message: "no reader recognizes the source" }
+}

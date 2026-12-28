@@ -233,7 +233,7 @@ fn is_product_document(a: kit.cfv.Archive, decls: Vec<kit.cfv.Decl>, parts: Vec<
             detected = .Some(true)
         } catch {
             Stop.Refused { .. } => {},
-            Stop.Unported { why } => fail Stop.Unported { why: move why },
+            other => fail move other,
         }
     }
     let ending = suffix(path)
@@ -615,7 +615,7 @@ fn read_named(path: str, wanted: Vec<str>, keep: bool) -> Read needs { std.sys.F
         Read.Named { name: move name, archive: move kept }
     } catch {
         Stop.Refused { .. } => Read.Skipped,
-        Stop.Unported { why } => Read.Stopped { stop: Stop.Unported { why: move why } },
+        other => Read.Stopped { stop: move other },
     }
 }
 
@@ -922,7 +922,7 @@ fn CatiaReader.assembly(mut r: CatiaReader, a: kit.cfv.Archive, path: str, sha25
                 "catia.product.component_decode_failed", "CATIA component could not be decoded: ${source}: ${message}", "warning",
                 [f("definition_name", text(matches[i].name))],
             )),
-            Stop.Unported { why } => fail Stop.Unported { why: move why },
+            other => fail move other,
         }
     }
     let t = p.tables[0]
