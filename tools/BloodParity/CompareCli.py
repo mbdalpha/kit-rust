@@ -7,10 +7,8 @@ Run this with the interpreter that has Python Kit installed.
 
 import json
 import sys
-import tempfile
-from pathlib import Path
 
-from PythonKit import RunCase, RunPython
+from PythonKit import CaseFolder, RunCase, RunReference
 
 KCases: list[list[str]] = [
     ["formats"],
@@ -78,13 +76,8 @@ KCases: list[list[str]] = [
 
 def MainEntry() -> int:
     Python, Blood = sys.argv[1:3]
-    with tempfile.TemporaryDirectory() as Name:
-        Wanted = RunPython(KCases, Path(Name))
-    Failures = 0
-    for Index in (0, 1, 3, 39, 40, 41, 48):
-        if RunCase(Python, KCases[Index]) != Wanted[Index]:
-            Failures += 1
-            print("FORK DIFFERS", KCases[Index])
+    with CaseFolder("cli") as Folder:
+        Wanted, Failures = RunReference(Python, KCases, (0, 1, 3, 39, 40, 41, 48), Folder)
     for Args, Want in zip(KCases, Wanted, strict=True):
         Got = RunCase(Blood, Args)
         if Got != Want:
